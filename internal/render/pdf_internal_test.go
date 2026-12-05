@@ -13,9 +13,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1226,6 +1228,28 @@ func TestParseAndDialCDPLoopbackWebSocketURL(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("negative invalid URL syntax does not duplicate redacted URL", func(t *testing.T) {
+		dummyToken := "ghp_" + strings.Repeat("d", 36)
+		rawURL := "ws://127.0.0.1:9222/%\x7f" + dummyToken
+		_, _, err := parseCDPLoopbackWebSocketURL(rawURL)
+		if err == nil {
+			t.Fatalf("expected error for %q, got nil", rawURL)
+		}
+		msg := err.Error()
+		if !strings.HasPrefix(msg, "invalid websocket URL: ") {
+			t.Errorf("error %q missing prefix %q", msg, "invalid websocket URL: ")
+		}
+		if strings.Contains(msg, dummyToken) {
+			t.Errorf("error leaked raw token: %s", msg)
+		}
+		if got := strings.Count(msg, "127.0.0.1:9222"); got != 1 {
+			t.Errorf("expected malformed URL host once in %q, got %d occurrences", msg, got)
+		}
+		if got := strings.Count(msg, "[REDACTED]"); got != 1 {
+			t.Errorf("expected redacted token once in %q, got %d occurrences", msg, got)
+		}
+	})
 }
 
 func TestCDPError_RedactionAndTransientCheck(t *testing.T) {
@@ -1367,6 +1391,100 @@ func TestShouldDisableChromiumSandbox_NonLinuxWarning(t *testing.T) {
 		}
 		if rootBuf.Len() != 0 {
 			t.Errorf("expected no env-override warning when only root/docker triggered disablement, got %q", rootBuf.String())
+		}
+	})
+}
+
+func TestChromiumLaunchArgs_NonLinuxWarningOnce(t *testing.T) {
+	t.Run("emits warning at most once across repeated invocations with shared sync.Once", func(t *testing.T) {
+		for _, goos := range []string{"windows", "darwin"} {
+			t.Run(goos, func(t *testing.T) {
+				var warnOnce sync.Once
+				var warnBuf bytes.Buffer
+
+				// Prior Linux or clean desktop calls must not consume warnOnce before a non-Linux override occurs.
+				t.Setenv("RESUMAI_CHROMIUM_NO_SANDBOX", "1")
+				t.Setenv("CI", "")
+				t.Setenv("GITHUB_ACTIONS", "")
+				_ = chromiumLaunchArgsWithOnce("/tmp/resumai-profile", "linux", 1000, false, &warnOnce, &warnBuf)
+				if warnBuf.Len() != 0 {
+					t.Fatalf("expected no warning on linux, got %q", warnBuf.String())
+				}
+
+				t.Setenv("RESUMAI_CHROMIUM_NO_SANDBOX", "")
+				_ = chromiumLaunchArgsWithOnce("/tmp/resumai-profile", goos, 1000, false, &warnOnce, &warnBuf)
+				if warnBuf.Len() != 0 {
+					t.Fatalf("expected no warning for clean %s host, got %q", goos, warnBuf.String())
+				}
+
+				t.Setenv("RESUMAI_CHROMIUM_NO_SANDBOX", "1")
+				t.Setenv("CI", "true")
+
+				firstArgs := chromiumLaunchArgsWithOnce("/tmp/resumai-profile", goos, 1000, false, &warnOnce, &warnBuf)
+				firstOut := warnBuf.String()
+				if count := strings.Count(firstOut, "resumai warning: disabling Chromium renderer sandbox on non-Linux host ("+goos+")"); count != 1 {
+					t.Fatalf("expected 1 warning on first %s call, got %d (%q)", goos, count, firstOut)
+				}
+				if !strings.Contains(strings.Join(firstArgs, " "), "--no-sandbox") {
+					t.Errorf("expected --no-sandbox on first %s call, got %v", goos, firstArgs)
+				}
+
+				secondArgs := chromiumLaunchArgsWithOnce("/tmp/resumai-profile", goos, 1000, false, &warnOnce, &warnBuf)
+				if warnBuf.String() != firstOut {
+					t.Errorf("expected second %s invocation to emit no duplicate warning; before=%q after=%q", goos, firstOut, warnBuf.String())
+				}
+				if !strings.Contains(strings.Join(secondArgs, " "), "--no-sandbox") {
+					t.Errorf("expected --no-sandbox on second %s call, got %v", goos, secondArgs)
+				}
+			})
+		}
+	})
+
+	t.Run("chromiumLaunchArgs emits os.Stderr warning at most once per process", func(t *testing.T) {
+		origOnce := chromiumSandboxWarnOnce
+		chromiumSandboxWarnOnce = new(sync.Once)
+		defer func() {
+			chromiumSandboxWarnOnce = origOnce
+		}()
+
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe() failed: %v", err)
+		}
+		origStderr := os.Stderr
+		os.Stderr = w
+		defer func() {
+			os.Stderr = origStderr
+			_ = r.Close()
+		}()
+
+		t.Setenv("RESUMAI_CHROMIUM_NO_SANDBOX", "1")
+		t.Setenv("CI", "")
+		t.Setenv("GITHUB_ACTIONS", "")
+
+		args1 := chromiumLaunchArgs("/tmp/resumai-profile")
+		args2 := chromiumLaunchArgs("/tmp/resumai-profile")
+
+		if err := w.Close(); err != nil {
+			t.Fatalf("close stderr pipe writer failed: %v", err)
+		}
+		var stderrBuf bytes.Buffer
+		if _, err := io.Copy(&stderrBuf, r); err != nil {
+			t.Fatalf("read stderr pipe failed: %v", err)
+		}
+
+		for idx, args := range [][]string{args1, args2} {
+			if !strings.Contains(strings.Join(args, " "), "--no-sandbox") {
+				t.Errorf("call %d expected --no-sandbox, got %v", idx+1, args)
+			}
+		}
+
+		wantCount := 1
+		if runtime.GOOS == "linux" {
+			wantCount = 0
+		}
+		if gotCount := strings.Count(stderrBuf.String(), "resumai warning: disabling Chromium renderer sandbox on non-Linux host"); gotCount != wantCount {
+			t.Errorf("expected %d warning(s) on %s, got %d (%q)", wantCount, runtime.GOOS, gotCount, stderrBuf.String())
 		}
 	})
 }

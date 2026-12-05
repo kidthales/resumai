@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -730,13 +733,52 @@ func TestPDFPrinter_PrintHTML_WithRenderedCSP(t *testing.T) {
 	if !strings.Contains(string(htmlBytes), "img-src data:;") {
 		t.Fatalf("rendered HTML missing img-src data:; CSP directive")
 	}
+	if !bytes.Contains(htmlBytes, []byte("</body>")) {
+		t.Fatalf("rendered HTML missing closing </body> tag")
+	}
+
+	// Minimal valid 1x1 transparent PNG payload served from loopback for positive/negative CSP verification.
+	oneByOnePNG := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+		0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+		0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+		0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+		0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+		0x42, 0x60, 0x82,
+	}
+
+	var blockedHits atomic.Int64
+	var controlHits atomic.Int64
+	imgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/blocked.png":
+			blockedHits.Add(1)
+		case "/control.png":
+			controlHits.Add(1)
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(oneByOnePNG)
+	}))
+	defer imgServer.Close()
 
 	printer, err := render.NewPDFPrinter(render.WithTimeout(30 * time.Second))
 	if err != nil {
 		t.Fatalf("failed to initialize PDFPrinter: %v", err)
 	}
 
-	pdfBytes, telemetry, err := printer.PrintHTML(htmlBytes)
+	// 1. Rendered CSP (img-src data:;) must block external HTTP image fetches to loopback.
+	blockedHTML := bytes.Replace(
+		htmlBytes,
+		[]byte("</body>"),
+		[]byte(fmt.Sprintf(`  <img src="%s/blocked.png" alt="csp-blocked-probe">`+"\n</body>", imgServer.URL)),
+		1,
+	)
+
+	pdfBytes, telemetry, err := printer.PrintHTML(blockedHTML)
 	if err != nil {
 		t.Fatalf("PrintHTML with img-src data:; CSP failed: %v", err)
 	}
@@ -745,5 +787,29 @@ func TestPDFPrinter_PrintHTML_WithRenderedCSP(t *testing.T) {
 	}
 	if telemetry == nil || telemetry.PageCount < 1 {
 		t.Fatalf("expected valid layout telemetry under updated CSP, got %+v", telemetry)
+	}
+	if got := blockedHits.Load(); got != 0 {
+		t.Fatalf("expected external non-data: image to be blocked by img-src data:; CSP, got %d HTTP request(s)", got)
+	}
+
+	// 2. Positive control: explicitly permitting the loopback origin in img-src proves Chromium
+	// actively fetches external <img> tags during PrintHTML when CSP allows them.
+	controlHTML := bytes.Replace(
+		htmlBytes,
+		[]byte("img-src data:;"),
+		[]byte(fmt.Sprintf("img-src data: %s;", imgServer.URL)),
+		1,
+	)
+	controlHTML = bytes.Replace(
+		controlHTML,
+		[]byte("</body>"),
+		[]byte(fmt.Sprintf(`  <img src="%s/control.png" alt="csp-control-probe">`+"\n</body>", imgServer.URL)),
+		1,
+	)
+	if _, _, err := printer.PrintHTML(controlHTML); err != nil {
+		t.Fatalf("PrintHTML positive control with loopback img-src failed: %v", err)
+	}
+	if got := controlHits.Load(); got < 1 {
+		t.Fatalf("expected positive-control loopback image fetch when img-src permits %s, got %d request(s)", imgServer.URL, got)
 	}
 }
