@@ -47,3 +47,34 @@ func TestKindGuards_DirectAST(t *testing.T) {
 		t.Fatalf("expected mappingLookup to ignore non-scalar keys")
 	}
 }
+
+func TestExactStepAllowlist_VerifyJobsRequireExactRun(t *testing.T) {
+	t.Parallel()
+
+	if len(exactStepAllowlist) == 0 {
+		t.Fatal("exactStepAllowlist must not be empty")
+	}
+
+	verifyEntries := 0
+	for pairKey, rule := range exactStepAllowlist {
+		jobID, stepName, ok := strings.Cut(pairKey, "/")
+		if !ok || strings.TrimSpace(jobID) == "" || strings.TrimSpace(stepName) == "" {
+			t.Fatalf("exactStepAllowlist key %q must follow \"jobID/stepName\" format", pairKey)
+		}
+		if namedVerifyJobs[jobID] {
+			verifyEntries++
+			if !rule.requireExactRun {
+				t.Errorf("exactStepAllowlist entry %q targets verify job %q and must set requireExactRun: true", pairKey, jobID)
+			}
+			if strings.TrimSpace(rule.expectedRun) == "" {
+				t.Errorf("exactStepAllowlist entry %q targets verify job %q and must specify a non-empty expectedRun", pairKey, jobID)
+			}
+		} else if rule.requireExactRun && strings.TrimSpace(rule.expectedRun) == "" {
+			t.Errorf("exactStepAllowlist entry %q sets requireExactRun: true with an empty expectedRun", pairKey)
+		}
+	}
+
+	if verifyEntries == 0 {
+		t.Fatal("expected at least one verify-job entry in exactStepAllowlist")
+	}
+}
