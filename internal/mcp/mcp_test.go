@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -820,46 +821,52 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 	}
 	assertHasKeys(t, "alignment_check.properties", acProps, "critic_agent", "summary", "matched_signals", "missing_signals", "recommendations", "passed")
 
-	// Seed vault + triaged/drafted application.
+	// Seed shared vault catalog entities once; each subtest seeds its own application_id
+	// so cases remain order-independent.
 	callToolJSON(t, srv, "resumai_save_organization", map[string]any{"id": "org-1", "name": "Acme"})
 	callToolJSON(t, srv, "resumai_save_role", map[string]any{"id": "role-1", "org_id": "org-1", "title": "Staff Engineer"})
 	callToolJSON(t, srv, "resumai_save_fact", map[string]any{
 		"id": "fact-1", "role_id": "role-1", "headline": "Cut P99", "details": "Cut P99 by 42%.", "epistemic_state": "verified",
 	})
 	callToolJSON(t, srv, "resumai_save_archetype", map[string]any{"id": "arch-1", "name": "Systems"})
-	if res, _ := callToolJSON(t, srv, "resumai_save_triage", map[string]any{
-		"application_id": "app-strict-audit",
-		"role_title":     "Staff Engineer",
-		"company":        "Acme",
-		"raw_jd":         "Build pure-Go systems.",
-	}); res.IsError {
-		t.Fatalf("save_triage failed: %s", res.Content[0].Text)
-	}
-	if res, _ := callToolJSON(t, srv, "resumai_save_draft", map[string]any{
-		"application_id": "app-strict-audit",
-		"draft": map[string]any{
-			"archetype_id": "arch-1",
-			"experience": []map[string]any{
-				{
-					"role_title":   "Staff Engineer",
-					"organization": "Acme",
-					"highlights": []map[string]any{
-						{"id": "b-1", "text": "Cut P99 by 42%.", "fact_ids": []string{"fact-1"}},
+
+	seedStrictAuditApp := func(t *testing.T, appID string) string {
+		t.Helper()
+		if res, _ := callToolJSON(t, srv, "resumai_save_triage", map[string]any{
+			"application_id": appID,
+			"role_title":     "Staff Engineer",
+			"company":        "Acme",
+			"raw_jd":         "Build pure-Go systems.",
+		}); res.IsError {
+			t.Fatalf("save_triage failed: %s", res.Content[0].Text)
+		}
+		if res, _ := callToolJSON(t, srv, "resumai_save_draft", map[string]any{
+			"application_id": appID,
+			"draft": map[string]any{
+				"archetype_id": "arch-1",
+				"experience": []map[string]any{
+					{
+						"role_title":   "Staff Engineer",
+						"organization": "Acme",
+						"highlights": []map[string]any{
+							{"id": "b-1", "text": "Cut P99 by 42%.", "fact_ids": []string{"fact-1"}},
+						},
 					},
 				},
+				"page_budget": 1,
 			},
-			"page_budget": 1,
-		},
-	}); res.IsError {
-		t.Fatalf("save_draft failed: %s", res.Content[0].Text)
-	}
-	res, bundle := callToolJSON(t, srv, "resumai_get_audit_bundle", map[string]any{"application_id": "app-strict-audit"})
-	if res.IsError {
-		t.Fatalf("get_audit_bundle failed: %s", res.Content[0].Text)
-	}
-	draftSHA, ok := bundle["draft_sha256"].(string)
-	if !ok || len(draftSHA) != 64 {
-		t.Fatalf("expected 64-char draft_sha256, got %v", bundle["draft_sha256"])
+		}); res.IsError {
+			t.Fatalf("save_draft failed: %s", res.Content[0].Text)
+		}
+		res, bundle := callToolJSON(t, srv, "resumai_get_audit_bundle", map[string]any{"application_id": appID})
+		if res.IsError {
+			t.Fatalf("get_audit_bundle failed: %s", res.Content[0].Text)
+		}
+		draftSHA, ok := bundle["draft_sha256"].(string)
+		if !ok || len(draftSHA) != 64 {
+			t.Fatalf("expected 64-char draft_sha256, got %v", bundle["draft_sha256"])
+		}
+		return draftSHA
 	}
 
 	mustJSON := func(m map[string]any) string {
@@ -890,7 +897,7 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 	secretToken := "ghp_" + strings.Repeat("a", 36)
 	cases := []struct {
 		name          string
-		rawArgs       string
+		buildArgs     func(appID, draftSHA string) string
 		wantError     bool
 		wantSubstr    string
 		forbidSubstr  string
@@ -899,11 +906,13 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 	}{
 		{
 			name: "omitted_draft_sha256",
-			rawArgs: mustJSON(map[string]any{
-				"application_id":  "app-strict-audit",
-				"fact_check":      validFactCheck(),
-				"alignment_check": validAlignmentCheck(),
-			}),
+			buildArgs: func(appID, _ string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"fact_check":      validFactCheck(),
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
 			wantError:     true,
 			wantSubstr:    "draft_sha256",
 			wantState:     domain.StateDrafted,
@@ -911,12 +920,14 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 		},
 		{
 			name: "empty_draft_sha256",
-			rawArgs: mustJSON(map[string]any{
-				"application_id":  "app-strict-audit",
-				"draft_sha256":    "",
-				"fact_check":      validFactCheck(),
-				"alignment_check": validAlignmentCheck(),
-			}),
+			buildArgs: func(appID, _ string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"draft_sha256":    "",
+					"fact_check":      validFactCheck(),
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
 			wantError:     true,
 			wantSubstr:    "draft_sha256",
 			wantState:     domain.StateDrafted,
@@ -924,12 +935,14 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 		},
 		{
 			name: "whitespace_draft_sha256",
-			rawArgs: mustJSON(map[string]any{
-				"application_id":  "app-strict-audit",
-				"draft_sha256":    "  \t\n ",
-				"fact_check":      validFactCheck(),
-				"alignment_check": validAlignmentCheck(),
-			}),
+			buildArgs: func(appID, _ string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"draft_sha256":    "  \t\n ",
+					"fact_check":      validFactCheck(),
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
 			wantError:     true,
 			wantSubstr:    "draft_sha256",
 			wantState:     domain.StateDrafted,
@@ -937,12 +950,14 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 		},
 		{
 			name: "mismatched_draft_sha256",
-			rawArgs: mustJSON(map[string]any{
-				"application_id":  "app-strict-audit",
-				"draft_sha256":    strings.Repeat("0", 64),
-				"fact_check":      validFactCheck(),
-				"alignment_check": validAlignmentCheck(),
-			}),
+			buildArgs: func(appID, _ string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"draft_sha256":    strings.Repeat("0", 64),
+					"fact_check":      validFactCheck(),
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
 			wantError:     true,
 			wantSubstr:    "does not match",
 			wantState:     domain.StateDrafted,
@@ -950,13 +965,15 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 		},
 		{
 			name: "unknown_top_level_field",
-			rawArgs: mustJSON(map[string]any{
-				"application_id":  "app-strict-audit",
-				"draft_sha256":    draftSHA,
-				"extra_field":     true,
-				"fact_check":      validFactCheck(),
-				"alignment_check": validAlignmentCheck(),
-			}),
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"draft_sha256":    draftSHA,
+					"extra_field":     true,
+					"fact_check":      validFactCheck(),
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
 			wantError:     true,
 			wantSubstr:    "unknown field",
 			wantState:     domain.StateDrafted,
@@ -964,17 +981,19 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 		},
 		{
 			name: "unknown_fact_check_field_issues",
-			rawArgs: mustJSON(map[string]any{
-				"application_id": "app-strict-audit",
-				"draft_sha256":   draftSHA,
-				"fact_check": map[string]any{
-					"critic_agent": domain.CriticFactChecker,
-					"summary":      "Mistyped key.",
-					"issues":       []any{},
-					"passed":       true,
-				},
-				"alignment_check": validAlignmentCheck(),
-			}),
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check": map[string]any{
+						"critic_agent": domain.CriticFactChecker,
+						"summary":      "Mistyped key.",
+						"issues":       []any{},
+						"passed":       true,
+					},
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
 			wantError:     true,
 			wantSubstr:    "unknown field",
 			wantState:     domain.StateDrafted,
@@ -982,19 +1001,21 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 		},
 		{
 			name: "unknown_discrepancy_item_field",
-			rawArgs: mustJSON(map[string]any{
-				"application_id": "app-strict-audit",
-				"draft_sha256":   draftSHA,
-				"fact_check": map[string]any{
-					"critic_agent": domain.CriticFactChecker,
-					"summary":      "Mistyped discrepancy field.",
-					"discrepancies": []map[string]any{
-						{"severity": "low", "finding": "Minor", "reason": "typo"},
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check": map[string]any{
+						"critic_agent": domain.CriticFactChecker,
+						"summary":      "Mistyped discrepancy field.",
+						"discrepancies": []map[string]any{
+							{"severity": "low", "finding": "Minor", "reason": "typo"},
+						},
+						"passed": true,
 					},
-					"passed": true,
-				},
-				"alignment_check": validAlignmentCheck(),
-			}),
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
 			wantError:     true,
 			wantSubstr:    "unknown field",
 			wantState:     domain.StateDrafted,
@@ -1002,17 +1023,19 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 		},
 		{
 			name: "unknown_alignment_check_field_gaps",
-			rawArgs: mustJSON(map[string]any{
-				"application_id": "app-strict-audit",
-				"draft_sha256":   draftSHA,
-				"fact_check":     validFactCheck(),
-				"alignment_check": map[string]any{
-					"critic_agent": domain.CriticAlignmentChecker,
-					"summary":      "Mistyped alignment key.",
-					"gaps":         []string{"Go"},
-					"passed":       true,
-				},
-			}),
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check":     validFactCheck(),
+					"alignment_check": map[string]any{
+						"critic_agent": domain.CriticAlignmentChecker,
+						"summary":      "Mistyped alignment key.",
+						"gaps":         []string{"Go"},
+						"passed":       true,
+					},
+				})
+			},
 			wantError:     true,
 			wantSubstr:    "unknown field",
 			wantState:     domain.StateDrafted,
@@ -1020,16 +1043,18 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 		},
 		{
 			name: "mistyped_fact_check_passed_string",
-			rawArgs: mustJSON(map[string]any{
-				"application_id": "app-strict-audit",
-				"draft_sha256":   draftSHA,
-				"fact_check": map[string]any{
-					"critic_agent": domain.CriticFactChecker,
-					"summary":      "Wrong bool type.",
-					"passed":       "yes",
-				},
-				"alignment_check": validAlignmentCheck(),
-			}),
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check": map[string]any{
+						"critic_agent": domain.CriticFactChecker,
+						"summary":      "Wrong bool type.",
+						"passed":       "yes",
+					},
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
 			wantError:     true,
 			wantSubstr:    "invalid tool arguments",
 			wantState:     domain.StateDrafted,
@@ -1037,26 +1062,325 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 		},
 		{
 			name: "trailing_json_token",
-			rawArgs: mustJSON(map[string]any{
-				"application_id":  "app-strict-audit",
-				"draft_sha256":    draftSHA,
-				"fact_check":      validFactCheck(),
-				"alignment_check": validAlignmentCheck(),
-			}) + `{"trailing":1}`,
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"draft_sha256":    draftSHA,
+					"fact_check":      validFactCheck(),
+					"alignment_check": validAlignmentCheck(),
+				}) + `{"trailing":1}`
+			},
 			wantError:     true,
 			wantSubstr:    "trailing JSON",
 			wantState:     domain.StateDrafted,
 			wantAuditsSet: false,
 		},
 		{
+			name: "trailing_closing_brace",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"draft_sha256":    draftSHA,
+					"fact_check":      validFactCheck(),
+					"alignment_check": validAlignmentCheck(),
+				}) + `}`
+			},
+			wantError:     true,
+			wantSubstr:    "trailing JSON",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "trailing_closing_bracket",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"draft_sha256":    draftSHA,
+					"fact_check":      validFactCheck(),
+					"alignment_check": validAlignmentCheck(),
+				}) + `]`
+			},
+			wantError:     true,
+			wantSubstr:    "trailing JSON",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "trailing_empty_object",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"draft_sha256":    draftSHA,
+					"fact_check":      validFactCheck(),
+					"alignment_check": validAlignmentCheck(),
+				}) + `{}`
+			},
+			wantError:     true,
+			wantSubstr:    "trailing JSON",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "trailing_scalar_number",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"draft_sha256":    draftSHA,
+					"fact_check":      validFactCheck(),
+					"alignment_check": validAlignmentCheck(),
+				}) + `123`
+			},
+			wantError:     true,
+			wantSubstr:    "trailing JSON",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "trailing_scalar_string",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"draft_sha256":    draftSHA,
+					"fact_check":      validFactCheck(),
+					"alignment_check": validAlignmentCheck(),
+				}) + `"extra"`
+			},
+			wantError:     true,
+			wantSubstr:    "trailing JSON",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "omitted_fact_check",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"draft_sha256":    draftSHA,
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
+			wantError:     true,
+			wantSubstr:    "fact_check",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "omitted_alignment_check",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check":     validFactCheck(),
+				})
+			},
+			wantError:     true,
+			wantSubstr:    "alignment_check",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "omitted_fact_check_passed",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check": map[string]any{
+						"critic_agent": domain.CriticFactChecker,
+						"summary":      "Missing passed field.",
+					},
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
+			wantError:     true,
+			wantSubstr:    "fact_check.passed",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "null_fact_check_passed",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check": map[string]any{
+						"critic_agent": domain.CriticFactChecker,
+						"summary":      "Null passed field.",
+						"passed":       nil,
+					},
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
+			wantError:     true,
+			wantSubstr:    "fact_check.passed",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "omitted_fact_check_critic_agent",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check": map[string]any{
+						"summary": "Missing critic_agent.",
+						"passed":  true,
+					},
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
+			wantError:     true,
+			wantSubstr:    "fact_check.critic_agent",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "blank_fact_check_critic_agent",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check": map[string]any{
+						"critic_agent": "  \t ",
+						"summary":      "Blank critic_agent.",
+						"passed":       true,
+					},
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
+			wantError:     true,
+			wantSubstr:    "fact_check.critic_agent",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "omitted_alignment_check_passed",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check":     validFactCheck(),
+					"alignment_check": map[string]any{
+						"critic_agent": domain.CriticAlignmentChecker,
+						"summary":      "Missing passed field.",
+					},
+				})
+			},
+			wantError:     true,
+			wantSubstr:    "alignment_check.passed",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "null_alignment_check_passed",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check":     validFactCheck(),
+					"alignment_check": map[string]any{
+						"critic_agent": domain.CriticAlignmentChecker,
+						"summary":      "Null passed field.",
+						"passed":       nil,
+					},
+				})
+			},
+			wantError:     true,
+			wantSubstr:    "alignment_check.passed",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "omitted_alignment_check_critic_agent",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check":     validFactCheck(),
+					"alignment_check": map[string]any{
+						"summary": "Missing critic_agent.",
+						"passed":  true,
+					},
+				})
+			},
+			wantError:     true,
+			wantSubstr:    "alignment_check.critic_agent",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "blank_alignment_check_critic_agent",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check":     validFactCheck(),
+					"alignment_check": map[string]any{
+						"critic_agent": "  \n ",
+						"summary":      "Blank critic_agent.",
+						"passed":       true,
+					},
+				})
+			},
+			wantError:     true,
+			wantSubstr:    "alignment_check.critic_agent",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "omitted_discrepancy_finding",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check": map[string]any{
+						"critic_agent": domain.CriticFactChecker,
+						"summary":      "Missing discrepancy finding.",
+						"discrepancies": []map[string]any{
+							{"severity": "low"},
+						},
+						"passed": true,
+					},
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
+			wantError:     true,
+			wantSubstr:    "finding",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "blank_discrepancy_finding",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check": map[string]any{
+						"critic_agent": domain.CriticFactChecker,
+						"summary":      "Blank discrepancy finding.",
+						"discrepancies": []map[string]any{
+							{"severity": "low", "finding": "   \t "},
+						},
+						"passed": true,
+					},
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
+			wantError:     true,
+			wantSubstr:    "finding",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
 			name: "unknown_field_secret_redacted",
-			rawArgs: mustJSON(map[string]any{
-				"application_id":  "app-strict-audit",
-				"draft_sha256":    draftSHA,
-				secretToken:       true,
-				"fact_check":      validFactCheck(),
-				"alignment_check": validAlignmentCheck(),
-			}),
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"draft_sha256":    draftSHA,
+					secretToken:       true,
+					"fact_check":      validFactCheck(),
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
 			wantError:     true,
 			wantSubstr:    "[REDACTED]",
 			forbidSubstr:  secretToken,
@@ -1065,40 +1389,62 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 		},
 		{
 			name: "valid_strict_payload_with_discrepancy",
-			rawArgs: mustJSON(map[string]any{
-				"application_id": "app-strict-audit",
-				"draft_sha256":   draftSHA,
-				"fact_check": map[string]any{
-					"critic_agent": domain.CriticFactChecker,
-					"summary":      "Verified with minor phrasing note.",
-					"discrepancies": []map[string]any{
-						{"bullet_id": "b-1", "fact_id": "fact-1", "severity": "low", "finding": "Minor phrasing note"},
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check": map[string]any{
+						"critic_agent": domain.CriticFactChecker,
+						"summary":      "Verified with minor phrasing note.",
+						"discrepancies": []map[string]any{
+							{"bullet_id": "b-1", "fact_id": "fact-1", "severity": "low", "finding": "Minor phrasing note"},
+						},
+						"passed": true,
 					},
-					"passed": true,
-				},
-				"alignment_check": validAlignmentCheck(),
-			}),
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
 			wantError:     false,
 			wantState:     domain.StateAudited,
 			wantAuditsSet: true,
 		},
 		{
 			name: "valid_uppercase_padded_draft_sha256_reaudit",
-			rawArgs: mustJSON(map[string]any{
-				"application_id":  "app-strict-audit",
-				"draft_sha256":    "  " + strings.ToUpper(draftSHA) + "\n",
-				"fact_check":      validFactCheck(),
-				"alignment_check": validAlignmentCheck(),
-			}),
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"draft_sha256":    "  " + strings.ToUpper(draftSHA) + "\n",
+					"fact_check":      validFactCheck(),
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
+			wantError:     false,
+			wantState:     domain.StateAudited,
+			wantAuditsSet: true,
+		},
+		{
+			name: "valid_trailing_whitespace",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id":  appID,
+					"draft_sha256":    draftSHA,
+					"fact_check":      validFactCheck(),
+					"alignment_check": validAlignmentCheck(),
+				}) + "  \n\t "
+			},
 			wantError:     false,
 			wantState:     domain.StateAudited,
 			wantAuditsSet: true,
 		},
 	}
 
-	for _, tc := range cases {
+	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			res, err := srv.CallTool(context.Background(), "resumai_record_audits", json.RawMessage(tc.rawArgs))
+			appID := fmt.Sprintf("app-strict-audit-%02d", i)
+			draftSHA := seedStrictAuditApp(t, appID)
+			rawArgs := tc.buildArgs(appID, draftSHA)
+
+			res, err := srv.CallTool(context.Background(), "resumai_record_audits", json.RawMessage(rawArgs))
 			if err != nil {
 				t.Fatalf("CallTool unexpected protocol error: %v", err)
 			}
@@ -1120,7 +1466,7 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 				t.Fatalf("unexpected error for %s: %s", tc.name, text)
 			}
 
-			persisted, err := v.GetApplicationContext(context.Background(), "app-strict-audit")
+			persisted, err := v.GetApplicationContext(context.Background(), appID)
 			if err != nil {
 				t.Fatalf("GetApplicationContext: %v", err)
 			}

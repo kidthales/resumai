@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/kidthales/resumai/internal/domain"
 	"github.com/kidthales/resumai/internal/render"
@@ -151,7 +152,8 @@ func decodeArgsStrict[T any](raw json.RawMessage) (T, error) {
 	if err := dec.Decode(&out); err != nil {
 		return out, fmt.Errorf("invalid tool arguments: %w", err)
 	}
-	if dec.More() {
+	var trailing struct{}
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return out, errors.New("invalid tool arguments: unexpected trailing JSON data")
 	}
 	return out, nil
