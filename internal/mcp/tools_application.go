@@ -460,10 +460,18 @@ func (s *Server) handleGetAuditBundle(ctx context.Context, raw json.RawMessage) 
 		citedFacts = append(citedFacts, fact)
 
 		if _, seenRole := roleMap[fact.RoleID]; !seenRole {
-			if role, rerr := s.vault.GetRole(ctx, fact.RoleID); rerr == nil && role != nil {
+			role, rerr := ignoreNotFound(s.vault.GetRole(ctx, fact.RoleID))
+			if rerr != nil {
+				return nil, rerr
+			}
+			if role != nil {
 				roleMap[role.ID] = role
 				if _, seenOrg := orgMap[role.OrgID]; !seenOrg {
-					if org, oerr := s.vault.GetOrganization(ctx, role.OrgID); oerr == nil && org != nil {
+					org, oerr := ignoreNotFound(s.vault.GetOrganization(ctx, role.OrgID))
+					if oerr != nil {
+						return nil, oerr
+					}
+					if org != nil {
 						orgMap[org.ID] = org
 					}
 				}
@@ -488,8 +496,9 @@ func (s *Server) handleGetAuditBundle(ctx context.Context, raw json.RawMessage) 
 
 	var archetype *domain.Archetype
 	if app.ArchetypeID != "" {
-		if arch, aerr := s.vault.GetArchetype(ctx, app.ArchetypeID); aerr == nil {
-			archetype = arch
+		archetype, err = ignoreNotFound(s.vault.GetArchetype(ctx, app.ArchetypeID))
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -501,9 +510,9 @@ func (s *Server) handleGetAuditBundle(ctx context.Context, raw json.RawMessage) 
 		education = []*domain.Education{}
 	}
 
-	var logistics *domain.CandidateLogistics
-	if cl, lerr := s.vault.GetCandidateLogistics(ctx); lerr == nil {
-		logistics = cl
+	logistics, err := ignoreNotFound(s.vault.GetCandidateLogistics(ctx))
+	if err != nil {
+		return nil, err
 	}
 
 	draftSHA256, err := app.Draft.ContentSHA256()
@@ -792,4 +801,17 @@ func slugify(s string) string {
 		}
 	}
 	return strings.Trim(b.String(), "-")
+}
+
+// ignoreNotFound suppresses domain.ErrNotFound for optional vault lookups while
+// propagating all other read or decode errors.
+func ignoreNotFound[T any](v T, err error) (T, error) {
+	if err != nil {
+		var zero T
+		if errors.Is(err, domain.ErrNotFound) {
+			return zero, nil
+		}
+		return zero, err
+	}
+	return v, nil
 }

@@ -3,7 +3,9 @@ package mcp_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"github.com/kidthales/resumai/internal/mcp"
 	"github.com/kidthales/resumai/internal/render"
 	"github.com/kidthales/resumai/internal/vault"
+	_ "modernc.org/sqlite"
 )
 
 type stubMaterializer struct {
@@ -1479,6 +1482,280 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 				}
 			} else if persisted.Audits != nil {
 				t.Errorf("expected persisted Audits to remain nil on rejection, got %+v", persisted.Audits)
+			}
+		})
+	}
+}
+
+type faultInjectVault struct {
+	vault.Vault
+	roleErr      error
+	orgErr       error
+	archetypeErr error
+	logisticsErr error
+}
+
+func (f *faultInjectVault) GetRole(ctx context.Context, id string) (*domain.Role, error) {
+	if f.roleErr != nil {
+		return nil, f.roleErr
+	}
+	return f.Vault.GetRole(ctx, id)
+}
+
+func (f *faultInjectVault) GetOrganization(ctx context.Context, id string) (*domain.Organization, error) {
+	if f.orgErr != nil {
+		return nil, f.orgErr
+	}
+	return f.Vault.GetOrganization(ctx, id)
+}
+
+func (f *faultInjectVault) GetArchetype(ctx context.Context, id string) (*domain.Archetype, error) {
+	if f.archetypeErr != nil {
+		return nil, f.archetypeErr
+	}
+	return f.Vault.GetArchetype(ctx, id)
+}
+
+func (f *faultInjectVault) GetCandidateLogistics(ctx context.Context) (*domain.CandidateLogistics, error) {
+	if f.logisticsErr != nil {
+		return nil, f.logisticsErr
+	}
+	return f.Vault.GetCandidateLogistics(ctx)
+}
+
+func seedAuditBundleTestApp(t *testing.T, srv *mcp.Server, appID string) {
+	t.Helper()
+	for _, call := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"resumai_save_organization", map[string]any{"id": "org-1", "name": "Acme Corp"}},
+		{"resumai_save_role", map[string]any{"id": "role-1", "org_id": "org-1", "title": "Staff Engineer"}},
+		{"resumai_save_fact", map[string]any{
+			"id": "fact-1", "role_id": "role-1", "headline": "Cut latency", "details": "Reduced P99 by 42%.", "epistemic_state": "verified",
+		}},
+		{"resumai_save_archetype", map[string]any{"id": "arch-1", "name": "Systems"}},
+		{"resumai_save_logistics", map[string]any{"target_title": "Staff Engineer", "work_authorization": "US Citizen"}},
+		{"resumai_save_triage", map[string]any{
+			"application_id": appID,
+			"role_title":     "Staff Engineer",
+			"company":        "Acme Corp",
+			"raw_jd":         "Build Go systems.",
+		}},
+		{"resumai_save_draft", map[string]any{
+			"application_id": appID,
+			"draft": map[string]any{
+				"archetype_id": "arch-1",
+				"experience": []map[string]any{
+					{
+						"role_title":   "Staff Engineer",
+						"organization": "Acme Corp",
+						"highlights": []map[string]any{
+							{"id": "b-1", "text": "Reduced P99 by 42%.", "fact_ids": []string{"fact-1"}},
+						},
+					},
+				},
+				"page_budget": 1,
+			},
+		}},
+	} {
+		res, _ := callToolJSON(t, srv, call.tool, call.args)
+		if res.IsError {
+			t.Fatalf("%s failed: %s", call.tool, res.Content[0].Text)
+		}
+	}
+}
+
+func TestGetAuditBundleCorruptedSQLiteJSON(t *testing.T) {
+	cases := []struct {
+		name       string
+		corruptSQL string
+		wantSubstr string
+	}{
+		{
+			name:       "corrupted_role_tech_stack_json",
+			corruptSQL: `UPDATE roles SET tech_stack = '{not-json' WHERE id = 'role-1';`,
+			wantSubstr: "get role tech_stack",
+		},
+		{
+			name:       "corrupted_archetype_core_competencies_json",
+			corruptSQL: `UPDATE archetypes SET core_competencies = '{not-json' WHERE id = 'arch-1';`,
+			wantSubstr: "get archetype core_competencies",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "corrupt_bundle.db")
+			v, err := vault.OpenPath(dbPath)
+			if err != nil {
+				t.Fatalf("open vault: %v", err)
+			}
+			t.Cleanup(func() {
+				_ = v.Close()
+			})
+
+			srv := mcp.NewServer(v)
+			seedAuditBundleTestApp(t, srv, "app-corrupt")
+
+			rawDB, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatalf("open raw sqlite: %v", err)
+			}
+			if _, err := rawDB.Exec("PRAGMA busy_timeout = 5000;"); err != nil {
+				_ = rawDB.Close()
+				t.Fatalf("set busy_timeout: %v", err)
+			}
+			if _, err := rawDB.Exec(tc.corruptSQL); err != nil {
+				_ = rawDB.Close()
+				t.Fatalf("corrupt sql %q: %v", tc.corruptSQL, err)
+			}
+			if err := rawDB.Close(); err != nil {
+				t.Fatalf("close raw sqlite: %v", err)
+			}
+
+			res, _ := callToolJSON(t, srv, "resumai_get_audit_bundle", map[string]any{
+				"application_id": "app-corrupt",
+			})
+			if !res.IsError {
+				t.Fatalf("expected fail-closed error on corrupted SQLite JSON, got success: %s", res.Content[0].Text)
+			}
+			if !strings.Contains(res.Content[0].Text, tc.wantSubstr) {
+				t.Fatalf("expected error containing %q, got %q", tc.wantSubstr, res.Content[0].Text)
+			}
+		})
+	}
+}
+
+func TestGetAuditBundleEnrichmentErrorsAndNotFound(t *testing.T) {
+	cases := []struct {
+		name           string
+		configureFault func(*faultInjectVault)
+		wantError      bool
+		wantSubstr     string
+		checkBundle    func(t *testing.T, bundle map[string]any)
+	}{
+		{
+			name: "fail_closed_get_role_error",
+			configureFault: func(fv *faultInjectVault) {
+				fv.roleErr = errors.New("role read failed: sqlite I/O error")
+			},
+			wantError:  true,
+			wantSubstr: "role read failed",
+		},
+		{
+			name: "fail_closed_get_organization_error",
+			configureFault: func(fv *faultInjectVault) {
+				fv.orgErr = errors.New("org read failed: sqlite I/O error")
+			},
+			wantError:  true,
+			wantSubstr: "org read failed",
+		},
+		{
+			name: "fail_closed_get_archetype_error",
+			configureFault: func(fv *faultInjectVault) {
+				fv.archetypeErr = errors.New("archetype read failed: corrupt json")
+			},
+			wantError:  true,
+			wantSubstr: "archetype read failed",
+		},
+		{
+			name: "fail_closed_get_candidate_logistics_error",
+			configureFault: func(fv *faultInjectVault) {
+				fv.logisticsErr = errors.New("logistics read failed: sqlite I/O error")
+			},
+			wantError:  true,
+			wantSubstr: "logistics read failed",
+		},
+		{
+			name: "omit_role_and_org_on_err_not_found",
+			configureFault: func(fv *faultInjectVault) {
+				fv.roleErr = fmt.Errorf("missing role: %w", domain.ErrNotFound)
+			},
+			wantError: false,
+			checkBundle: func(t *testing.T, bundle map[string]any) {
+				t.Helper()
+				if roles, ok := bundle["roles"].([]any); !ok || len(roles) != 0 {
+					t.Errorf("expected empty roles slice on ErrNotFound, got %#v", bundle["roles"])
+				}
+				if orgs, ok := bundle["organizations"].([]any); !ok || len(orgs) != 0 {
+					t.Errorf("expected empty organizations slice when role not found, got %#v", bundle["organizations"])
+				}
+				if bundle["archetype"] == nil || bundle["logistics"] == nil {
+					t.Errorf("expected archetype and logistics to remain populated, got archetype=%v logistics=%v", bundle["archetype"], bundle["logistics"])
+				}
+			},
+		},
+		{
+			name: "omit_org_on_err_not_found_keeps_role",
+			configureFault: func(fv *faultInjectVault) {
+				fv.orgErr = domain.ErrNotFound
+			},
+			wantError: false,
+			checkBundle: func(t *testing.T, bundle map[string]any) {
+				t.Helper()
+				if roles, ok := bundle["roles"].([]any); !ok || len(roles) != 1 {
+					t.Errorf("expected 1 role when only org is ErrNotFound, got %#v", bundle["roles"])
+				}
+				if orgs, ok := bundle["organizations"].([]any); !ok || len(orgs) != 0 {
+					t.Errorf("expected empty organizations slice on ErrNotFound, got %#v", bundle["organizations"])
+				}
+			},
+		},
+		{
+			name: "omit_archetype_on_err_not_found",
+			configureFault: func(fv *faultInjectVault) {
+				fv.archetypeErr = domain.ErrNotFound
+			},
+			wantError: false,
+			checkBundle: func(t *testing.T, bundle map[string]any) {
+				t.Helper()
+				if bundle["archetype"] != nil {
+					t.Errorf("expected nil archetype on ErrNotFound, got %#v", bundle["archetype"])
+				}
+			},
+		},
+		{
+			name: "omit_logistics_on_err_not_found",
+			configureFault: func(fv *faultInjectVault) {
+				fv.logisticsErr = domain.ErrNotFound
+			},
+			wantError: false,
+			checkBundle: func(t *testing.T, bundle map[string]any) {
+				t.Helper()
+				if bundle["logistics"] != nil {
+					t.Errorf("expected nil logistics on ErrNotFound, got %#v", bundle["logistics"])
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			baseVault, _ := newTestVaultAndServer(t)
+			fv := &faultInjectVault{Vault: baseVault}
+			srv := mcp.NewServer(fv)
+
+			seedAuditBundleTestApp(t, srv, "app-fault")
+			tc.configureFault(fv)
+
+			res, bundle := callToolJSON(t, srv, "resumai_get_audit_bundle", map[string]any{
+				"application_id": "app-fault",
+			})
+			if tc.wantError {
+				if !res.IsError {
+					t.Fatalf("expected error, got success: %s", res.Content[0].Text)
+				}
+				if tc.wantSubstr != "" && !strings.Contains(res.Content[0].Text, tc.wantSubstr) {
+					t.Fatalf("expected error containing %q, got %q", tc.wantSubstr, res.Content[0].Text)
+				}
+				return
+			}
+			if res.IsError {
+				t.Fatalf("unexpected error: %s", res.Content[0].Text)
+			}
+			if tc.checkBundle != nil {
+				tc.checkBundle(t, bundle)
 			}
 		})
 	}
