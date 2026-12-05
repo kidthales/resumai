@@ -1,4 +1,16 @@
 // Package gate0 implements Gate 0 workflow verification against GitHub Actions YAML ASTs.
+//
+// Trust Boundary for Preceding `uses:` Steps:
+// Gate 0 enforces a single-source CI contract by requiring verify jobs to execute
+// `./scripts/ci-local.ps1 -CI` (with only strictly allowlisted `run:` steps such as
+// tool installation). Preceding `uses:` steps (for example, `actions/checkout` and
+// `actions/setup-go`) do not define `run:` and are permitted without `exactStepAllowlist`
+// entries, but they execute in the same runner workspace and share `$GITHUB_ENV` and
+// `$GITHUB_PATH` prior to `./scripts/ci-local.ps1 -CI`. Consequently, all `uses:`
+// steps in verify jobs must remain pinned to immutable commit SHAs because an
+// untrusted or mutable action can modify workspace files, inject environment variables
+// via `$GITHUB_ENV`, or shadow executables via `$GITHUB_PATH` before Gate 0's local
+// CI script runs.
 package gate0
 
 import (
