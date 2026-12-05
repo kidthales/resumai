@@ -940,11 +940,47 @@ func shouldDisableChromiumSandboxWithWriter(goos string, euid int, hasDockerEnv 
 	return false
 }
 
+var chromiumSandboxWarnOnce = new(sync.Once)
+
+type onceWriter struct {
+	once *sync.Once
+	w    io.Writer
+}
+
+func (o *onceWriter) Write(p []byte) (int, error) {
+	if o == nil || o.w == nil {
+		return len(p), nil
+	}
+	if o.once == nil {
+		return o.w.Write(p)
+	}
+	var (
+		n   int
+		err error
+	)
+	o.once.Do(func() {
+		n, err = o.w.Write(p)
+	})
+	if err != nil {
+		return n, err
+	}
+	return len(p), nil
+}
+
 // chromiumLaunchArgs builds the headless Chromium CLI invocation arguments,
 // keeping the native renderer sandbox active on desktop hosts (Windows, macOS, and desktop Linux)
 // while passing necessary container/CI sandbox and shared-memory flags when sandboxing is disabled.
+// Non-Linux sandbox-disablement warnings are emitted to os.Stderr at most once per process.
 func chromiumLaunchArgs(userDataDir string) []string {
-	return chromiumLaunchArgsWithWriter(userDataDir, runtime.GOOS, os.Geteuid(), hasDockerEnvFile(), os.Stderr)
+	return chromiumLaunchArgsWithOnce(userDataDir, runtime.GOOS, os.Geteuid(), hasDockerEnvFile(), chromiumSandboxWarnOnce, os.Stderr)
+}
+
+func chromiumLaunchArgsWithOnce(userDataDir, goos string, euid int, hasDockerEnv bool, warnOnce *sync.Once, warn io.Writer) []string {
+	w := warn
+	if warnOnce != nil && warn != nil {
+		w = &onceWriter{once: warnOnce, w: warn}
+	}
+	return chromiumLaunchArgsWithWriter(userDataDir, goos, euid, hasDockerEnv, w)
 }
 
 func chromiumLaunchArgsWithWriter(userDataDir, goos string, euid int, hasDockerEnv bool, warn io.Writer) []string {
