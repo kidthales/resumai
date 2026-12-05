@@ -1226,6 +1226,28 @@ func TestParseAndDialCDPLoopbackWebSocketURL(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("negative invalid URL syntax does not duplicate redacted URL", func(t *testing.T) {
+		dummyToken := "ghp_" + strings.Repeat("d", 36)
+		rawURL := "ws://127.0.0.1:9222/%\x7f" + dummyToken
+		_, _, err := parseCDPLoopbackWebSocketURL(rawURL)
+		if err == nil {
+			t.Fatalf("expected error for %q, got nil", rawURL)
+		}
+		msg := err.Error()
+		if !strings.HasPrefix(msg, "invalid websocket URL: ") {
+			t.Errorf("error %q missing prefix %q", msg, "invalid websocket URL: ")
+		}
+		if strings.Contains(msg, dummyToken) {
+			t.Errorf("error leaked raw token: %s", msg)
+		}
+		if got := strings.Count(msg, "127.0.0.1:9222"); got != 1 {
+			t.Errorf("expected malformed URL host once in %q, got %d occurrences", msg, got)
+		}
+		if got := strings.Count(msg, "[REDACTED]"); got != 1 {
+			t.Errorf("expected redacted token once in %q, got %d occurrences", msg, got)
+		}
+	})
 }
 
 func TestCDPError_RedactionAndTransientCheck(t *testing.T) {

@@ -1324,19 +1324,20 @@ func parseCDPLoopbackWebSocketURL(wsURL string) (*url.URL, string, error) {
 
 	u, err := url.Parse(wsURL)
 	if err != nil {
+		// Redact before url.Error.Error() applies %q escaping (e.g. \x7f -> f before ghp_ or \\ in Windows paths).
 		var uerr *url.Error
 		if errors.As(err, &uerr) && uerr != nil {
 			innerMsg := ""
 			if uerr.Err != nil {
 				innerMsg = RedactSecrets(uerr.Err.Error())
 			}
-			return nil, "", fmt.Errorf("invalid websocket URL %q: %w", RedactSecrets(wsURL), &url.Error{
+			return nil, "", fmt.Errorf("invalid websocket URL: %w", &url.Error{
 				Op:  uerr.Op,
 				URL: RedactSecrets(uerr.URL),
 				Err: errors.New(innerMsg),
 			})
 		}
-		return nil, "", fmt.Errorf("invalid websocket URL %q: %s", RedactSecrets(wsURL), RedactSecrets(err.Error()))
+		return nil, "", fmt.Errorf("invalid websocket URL: %s", RedactSecrets(err.Error()))
 	}
 
 	if u.Scheme != "ws" {
