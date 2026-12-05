@@ -99,6 +99,16 @@ var reusableVerifyWorkflows = map[string]bool{
 	"./.github/workflows/ci.yaml": true,
 }
 
+var canonicalCIWorkflowFiles = map[string]bool{
+	"ci.yaml": true,
+	"ci.yml":  true,
+}
+
+func isCanonicalCIWorkflowFile(fileName string) bool {
+	base := filepath.Base(strings.ReplaceAll(fileName, "\\", "/"))
+	return canonicalCIWorkflowFiles[strings.ToLower(base)]
+}
+
 // VerifyWorkflowsDir validates every *.yml and *.yaml file in dir against the Gate 0
 // single-source CI contract. Fatal filesystem/empty-dir failures return an error;
 // workflow rule and YAML structural violations are returned as a slice.
@@ -246,7 +256,7 @@ func inspectWorkflowRoot(fileName string, root *yaml.Node) []string {
 	jobsNode, hasJobs := mappingLookup(root, "jobs")
 	if hasJobs {
 		if isNullScalar(jobsNode) {
-			// Empty jobs mapping treated as having zero jobs.
+			// Empty/null jobs mapping has zero jobs; canonical ci.yaml/ci.yml fails closed below.
 		} else if jobsNode.Kind != yaml.MappingNode {
 			violations = append(violations, fmt.Sprintf("%s: top-level 'jobs' must be a YAML mapping.", fileName))
 		} else {
@@ -271,14 +281,19 @@ func inspectWorkflowRoot(fileName string, root *yaml.Node) []string {
 		}
 	}
 
-	if len(verifyJobNames) > 0 {
-		verifyList := strings.Join(verifyJobNames, ", ")
-		if wfDefaultsNode, ok := mappingLookup(root, "defaults"); ok {
-			violations = append(violations, inspectDefaults(fileName, "workflow", fmt.Sprintf(" on verify job(s) (%s)", verifyList), wfDefaultsNode)...)
+	if len(verifyJobNames) == 0 {
+		if isCanonicalCIWorkflowFile(fileName) {
+			violations = append(violations, fmt.Sprintf("%s: canonical CI workflow must define at least one verify job to preserve single-source contract.", fileName))
 		}
-		if _, hasWfEnv := mappingLookup(root, "env"); hasWfEnv {
-			violations = append(violations, fmt.Sprintf("%s: workflow must not define 'env:' override on verify job(s) (%s) to preserve single-source contract.", fileName, verifyList))
-		}
+		return violations
+	}
+
+	verifyList := strings.Join(verifyJobNames, ", ")
+	if wfDefaultsNode, ok := mappingLookup(root, "defaults"); ok {
+		violations = append(violations, inspectDefaults(fileName, "workflow", fmt.Sprintf(" on verify job(s) (%s)", verifyList), wfDefaultsNode)...)
+	}
+	if _, hasWfEnv := mappingLookup(root, "env"); hasWfEnv {
+		violations = append(violations, fmt.Sprintf("%s: workflow must not define 'env:' override on verify job(s) (%s) to preserve single-source contract.", fileName, verifyList))
 	}
 
 	return violations

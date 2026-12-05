@@ -578,6 +578,79 @@ jobs:
 				"release.yaml: verify job 'verify' must not define execution-altering or unsupported key 'secrets:' to preserve single-source contract.",
 			},
 		},
+		{
+			name:     "negative_canonical_ci_yaml_missing_jobs_fails_closed",
+			fileName: "ci.yaml",
+			yaml: `---
+name: CI
+on: [push]
+`,
+			wantSubstrs: []string{
+				"ci.yaml: canonical CI workflow must define at least one verify job to preserve single-source contract.",
+			},
+		},
+		{
+			name:     "negative_canonical_ci_yaml_null_jobs_fails_closed",
+			fileName: "ci.yaml",
+			yaml: `---
+name: CI
+jobs:
+`,
+			wantSubstrs: []string{
+				"ci.yaml: canonical CI workflow must define at least one verify job to preserve single-source contract.",
+			},
+		},
+		{
+			name:     "negative_canonical_ci_yml_empty_jobs_fails_closed",
+			fileName: "ci.yml",
+			yaml: `---
+name: CI
+jobs: {}
+`,
+			wantSubstrs: []string{
+				"ci.yml: canonical CI workflow must define at least one verify job to preserve single-source contract.",
+			},
+		},
+		{
+			name:     "negative_canonical_ci_yaml_non_verify_jobs_only_fails_closed",
+			fileName: "ci.yaml",
+			yaml: `---
+name: CI
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: "Dispatch consolidated status card to #dev-ci-builds"
+        run: echo "done"
+`,
+			wantSubstrs: []string{
+				"ci.yaml: canonical CI workflow must define at least one verify job to preserve single-source contract.",
+			},
+		},
+		{
+			name:     "positive_auxiliary_workflow_missing_jobs_zero_violations",
+			fileName: "auxiliary.yaml",
+			yaml: `---
+name: Auxiliary
+on: workflow_dispatch
+`,
+		},
+		{
+			name:     "positive_auxiliary_workflow_null_jobs_zero_violations",
+			fileName: "auxiliary.yaml",
+			yaml: `---
+name: Auxiliary
+jobs: null
+`,
+		},
+		{
+			name:     "positive_auxiliary_workflow_empty_jobs_zero_violations",
+			fileName: "auxiliary.yml",
+			yaml: `---
+name: Auxiliary
+jobs: {}
+`,
+		},
 	}
 
 	for _, tc := range cases {
