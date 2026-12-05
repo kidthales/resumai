@@ -913,6 +913,10 @@ func hasDockerEnvFile() bool {
 // sandbox enabled. When environment overrides disable the sandbox on non-Linux hosts, a diagnostic
 // warning is written to warn if non-nil.
 func shouldDisableChromiumSandboxWithWriter(goos string, euid int, hasDockerEnv bool, warn io.Writer) bool {
+	return shouldDisableChromiumSandboxWithOnce(goos, euid, hasDockerEnv, nil, warn)
+}
+
+func shouldDisableChromiumSandboxWithOnce(goos string, euid int, hasDockerEnv bool, warnOnce *sync.Once, warn io.Writer) bool {
 	var envReasons []string
 	for _, key := range chromiumSandboxDisableEnvVars {
 		if isTruthyEnv(key) {
@@ -922,12 +926,19 @@ func shouldDisableChromiumSandboxWithWriter(goos string, euid int, hasDockerEnv 
 	if len(envReasons) > 0 {
 		normalizedGOOS := strings.ToLower(strings.TrimSpace(goos))
 		if normalizedGOOS != "" && normalizedGOOS != "linux" && warn != nil {
-			_, _ = fmt.Fprintf(
-				warn,
-				"resumai warning: disabling Chromium renderer sandbox on non-Linux host (%s) due to %s\n",
-				normalizedGOOS,
-				strings.Join(envReasons, ", "),
-			)
+			emit := func() {
+				_, _ = fmt.Fprintf(
+					warn,
+					"resumai warning: disabling Chromium renderer sandbox on non-Linux host (%s) due to %s\n",
+					normalizedGOOS,
+					strings.Join(envReasons, ", "),
+				)
+			}
+			if warnOnce != nil {
+				warnOnce.Do(emit)
+			} else {
+				emit()
+			}
 		}
 		return true
 	}
@@ -942,31 +953,6 @@ func shouldDisableChromiumSandboxWithWriter(goos string, euid int, hasDockerEnv 
 
 var chromiumSandboxWarnOnce = new(sync.Once)
 
-type onceWriter struct {
-	once *sync.Once
-	w    io.Writer
-}
-
-func (o *onceWriter) Write(p []byte) (int, error) {
-	if o == nil || o.w == nil {
-		return len(p), nil
-	}
-	if o.once == nil {
-		return o.w.Write(p)
-	}
-	var (
-		n   int
-		err error
-	)
-	o.once.Do(func() {
-		n, err = o.w.Write(p)
-	})
-	if err != nil {
-		return n, err
-	}
-	return len(p), nil
-}
-
 // chromiumLaunchArgs builds the headless Chromium CLI invocation arguments,
 // keeping the native renderer sandbox active on desktop hosts (Windows, macOS, and desktop Linux)
 // while passing necessary container/CI sandbox and shared-memory flags when sandboxing is disabled.
@@ -976,11 +962,7 @@ func chromiumLaunchArgs(userDataDir string) []string {
 }
 
 func chromiumLaunchArgsWithOnce(userDataDir, goos string, euid int, hasDockerEnv bool, warnOnce *sync.Once, warn io.Writer) []string {
-	w := warn
-	if warnOnce != nil && warn != nil {
-		w = &onceWriter{once: warnOnce, w: warn}
-	}
-	return chromiumLaunchArgsWithWriter(userDataDir, goos, euid, hasDockerEnv, w)
+	return chromiumLaunchArgsFor(userDataDir, goos, shouldDisableChromiumSandboxWithOnce(goos, euid, hasDockerEnv, warnOnce, warn))
 }
 
 func chromiumLaunchArgsWithWriter(userDataDir, goos string, euid int, hasDockerEnv bool, warn io.Writer) []string {
@@ -1360,7 +1342,8 @@ func parseCDPLoopbackWebSocketURL(wsURL string) (*url.URL, string, error) {
 
 	u, err := url.Parse(wsURL)
 	if err != nil {
-		// Redact before url.Error.Error() applies %q escaping (e.g. \x7f -> f before ghp_ or \\ in Windows paths).
+		// Redact URL and inner error before url.Error.Error() applies %q escaping
+		// (e.g., \x7f escaped as "\x7f" drops the \b boundary before ghp_, and Windows "\" becomes "\\").
 		var uerr *url.Error
 		if errors.As(err, &uerr) && uerr != nil {
 			innerMsg := ""

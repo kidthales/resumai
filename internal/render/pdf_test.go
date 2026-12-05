@@ -793,7 +793,8 @@ func TestPDFPrinter_PrintHTML_WithRenderedCSP(t *testing.T) {
 	}
 
 	// 2. Positive control: explicitly permitting the loopback origin in img-src proves Chromium
-	// actively fetches external <img> tags during PrintHTML when CSP allows them.
+	// actively fetches external <img> tags during PrintHTML when CSP allows them (PrintHTML awaits
+	// Page.loadEventFired, which waits for allowed subresource image loads to settle).
 	controlHTML := bytes.Replace(
 		htmlBytes,
 		[]byte("img-src data:;"),

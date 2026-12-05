@@ -540,36 +540,40 @@ func (s *Server) handleGetAuditBundle(ctx context.Context, raw json.RawMessage) 
 	}, nil
 }
 
+type recordAuditsDiscrepancyInput struct {
+	BulletID string                          `json:"bullet_id"`
+	FactID   string                          `json:"fact_id"`
+	Severity domain.AuditDiscrepancySeverity `json:"severity"`
+	Finding  string                          `json:"finding"`
+}
+
+type recordAuditsFactCheckInput struct {
+	CriticAgent   string                         `json:"critic_agent"`
+	Summary       string                         `json:"summary"`
+	Discrepancies []recordAuditsDiscrepancyInput `json:"discrepancies"`
+	Passed        *bool                          `json:"passed"`
+	RecordedAt    time.Time                      `json:"recorded_at"`
+}
+
+type recordAuditsAlignmentCheckInput struct {
+	CriticAgent     string    `json:"critic_agent"`
+	Summary         string    `json:"summary"`
+	MatchedSignals  []string  `json:"matched_signals"`
+	MissingSignals  []string  `json:"missing_signals"`
+	Recommendations []string  `json:"recommendations"`
+	Passed          *bool     `json:"passed"`
+	RecordedAt      time.Time `json:"recorded_at"`
+}
+
+type recordAuditsInput struct {
+	ApplicationID  string                           `json:"application_id"`
+	DraftSHA256    string                           `json:"draft_sha256"`
+	FactCheck      *recordAuditsFactCheckInput      `json:"fact_check"`
+	AlignmentCheck *recordAuditsAlignmentCheckInput `json:"alignment_check"`
+}
+
 func (s *Server) handleRecordAudits(ctx context.Context, raw json.RawMessage) (any, error) {
-	type discrepancyInput struct {
-		BulletID string                          `json:"bullet_id"`
-		FactID   string                          `json:"fact_id"`
-		Severity domain.AuditDiscrepancySeverity `json:"severity"`
-		Finding  string                          `json:"finding"`
-	}
-	type factCheckInput struct {
-		CriticAgent   string             `json:"critic_agent"`
-		Summary       string             `json:"summary"`
-		Discrepancies []discrepancyInput `json:"discrepancies"`
-		Passed        *bool              `json:"passed"`
-		RecordedAt    time.Time          `json:"recorded_at"`
-	}
-	type alignmentCheckInput struct {
-		CriticAgent     string    `json:"critic_agent"`
-		Summary         string    `json:"summary"`
-		MatchedSignals  []string  `json:"matched_signals"`
-		MissingSignals  []string  `json:"missing_signals"`
-		Recommendations []string  `json:"recommendations"`
-		Passed          *bool     `json:"passed"`
-		RecordedAt      time.Time `json:"recorded_at"`
-	}
-	type input struct {
-		ApplicationID  string               `json:"application_id"`
-		DraftSHA256    string               `json:"draft_sha256"`
-		FactCheck      *factCheckInput      `json:"fact_check"`
-		AlignmentCheck *alignmentCheckInput `json:"alignment_check"`
-	}
-	in, err := decodeArgsStrict[input](raw)
+	in, err := decodeArgsStrict[recordAuditsInput](raw)
 	if err != nil {
 		return nil, err
 	}
@@ -590,6 +594,9 @@ func (s *Server) handleRecordAudits(ctx context.Context, raw json.RawMessage) (a
 	if len(in.FactCheck.Discrepancies) > 0 {
 		discrepancies = make([]domain.FactualDiscrepancy, len(in.FactCheck.Discrepancies))
 		for i, d := range in.FactCheck.Discrepancies {
+			if err := d.Severity.Validate(); err != nil {
+				return nil, fmt.Errorf("fact_check.discrepancies[%d].severity: %w", i, err)
+			}
 			if strings.TrimSpace(d.Finding) == "" {
 				return nil, fmt.Errorf("fact_check.discrepancies[%d].finding is required", i)
 			}

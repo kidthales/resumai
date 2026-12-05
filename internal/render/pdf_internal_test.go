@@ -1440,6 +1440,7 @@ func TestChromiumLaunchArgs_NonLinuxWarningOnce(t *testing.T) {
 		}
 	})
 
+	// Non-parallel test: mutates process-global os.Stderr and chromiumSandboxWarnOnce.
 	t.Run("chromiumLaunchArgs emits os.Stderr warning at most once per process", func(t *testing.T) {
 		origOnce := chromiumSandboxWarnOnce
 		chromiumSandboxWarnOnce = new(sync.Once)
@@ -1453,8 +1454,12 @@ func TestChromiumLaunchArgs_NonLinuxWarningOnce(t *testing.T) {
 		}
 		origStderr := os.Stderr
 		os.Stderr = w
+		wClosed := false
 		defer func() {
 			os.Stderr = origStderr
+			if !wClosed {
+				_ = w.Close()
+			}
 			_ = r.Close()
 		}()
 
@@ -1465,6 +1470,7 @@ func TestChromiumLaunchArgs_NonLinuxWarningOnce(t *testing.T) {
 		args1 := chromiumLaunchArgs("/tmp/resumai-profile")
 		args2 := chromiumLaunchArgs("/tmp/resumai-profile")
 
+		wClosed = true
 		if err := w.Close(); err != nil {
 			t.Fatalf("close stderr pipe writer failed: %v", err)
 		}

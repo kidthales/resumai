@@ -1374,6 +1374,50 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 			wantAuditsSet: false,
 		},
 		{
+			name: "omitted_discrepancy_severity",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check": map[string]any{
+						"critic_agent": domain.CriticFactChecker,
+						"summary":      "Missing discrepancy severity.",
+						"discrepancies": []map[string]any{
+							{"finding": "Missing severity"},
+						},
+						"passed": true,
+					},
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
+			wantError:     true,
+			wantSubstr:    "severity",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
+			name: "unknown_discrepancy_severity",
+			buildArgs: func(appID, draftSHA string) string {
+				return mustJSON(map[string]any{
+					"application_id": appID,
+					"draft_sha256":   draftSHA,
+					"fact_check": map[string]any{
+						"critic_agent": domain.CriticFactChecker,
+						"summary":      "Unknown discrepancy severity.",
+						"discrepancies": []map[string]any{
+							{"severity": "critical", "finding": "Unknown severity"},
+						},
+						"passed": true,
+					},
+					"alignment_check": validAlignmentCheck(),
+				})
+			},
+			wantError:     true,
+			wantSubstr:    "severity",
+			wantState:     domain.StateDrafted,
+			wantAuditsSet: false,
+		},
+		{
 			name: "unknown_field_secret_redacted",
 			buildArgs: func(appID, draftSHA string) string {
 				return mustJSON(map[string]any{
@@ -1398,11 +1442,13 @@ func TestRecordAuditsStrictDecodingAndSchema(t *testing.T) {
 					"draft_sha256":   draftSHA,
 					"fact_check": map[string]any{
 						"critic_agent": domain.CriticFactChecker,
-						"summary":      "Verified with minor phrasing note.",
+						"summary":      "Verified with discrepancy severities.",
 						"discrepancies": []map[string]any{
 							{"bullet_id": "b-1", "fact_id": "fact-1", "severity": "low", "finding": "Minor phrasing note"},
+							{"bullet_id": "b-1", "fact_id": "fact-1", "severity": "medium", "finding": "Scope nuance"},
+							{"bullet_id": "b-1", "fact_id": "fact-1", "severity": "high", "finding": "Metric mismatch"},
 						},
-						"passed": true,
+						"passed": false,
 					},
 					"alignment_check": validAlignmentCheck(),
 				})

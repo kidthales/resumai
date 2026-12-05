@@ -689,6 +689,24 @@ name: Auxiliary
 jobs: {}
 `,
 		},
+		{
+			name:     "negative_verify_job_scalar_strategy_with_matrix_os_fails_closed",
+			fileName: "ci.yaml",
+			yaml: `---
+name: CI
+jobs:
+  test-and-build:
+    runs-on: ${{ matrix.os }}
+    strategy: ${{ fromJSON('{"matrix":{"os":["self-hosted"]}}') }}
+    steps:
+      - name: Run CI
+        run: ./scripts/ci-local.ps1 -CI
+`,
+			wantSubstrs: []string{
+				"ci.yaml: verify job 'test-and-build' 'strategy' must be a YAML mapping.",
+				"ci.yaml: verify job 'test-and-build' 'strategy' must be a YAML mapping when 'runs-on:' uses '${{ matrix.os }}'.",
+			},
+		},
 	}
 
 	for _, tc := range cases {

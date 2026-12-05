@@ -56,6 +56,9 @@ var allowedCanonicalStepKeys = map[string]bool{
 	"timeout-minutes":   true,
 }
 
+// Note: working-directory, env, if, continue-on-error (when truthy/dynamic), and timeout-minutes
+// are allowlisted here so inspectJob's explicit job-level checks (lines 355-374) emit targeted
+// single-source contract diagnostics instead of a generic unsupported-key violation.
 var allowedVerifyJobKeys = map[string]bool{
 	"name":              true,
 	"permissions":       true,
@@ -450,7 +453,7 @@ func inspectVerifyMatrixOS(fileName, jobID string, jobNode *yaml.Node) []string 
 		return []string{fmt.Sprintf("%s: verify job '%s' uses '${{ matrix.os }}' without a 'strategy.matrix.os' allowlist.", fileName, jobID)}
 	}
 	if stratNode.Kind != yaml.MappingNode {
-		return nil
+		return []string{fmt.Sprintf("%s: verify job '%s' 'strategy' must be a YAML mapping when 'runs-on:' uses '${{ matrix.os }}'.", fileName, jobID)}
 	}
 
 	matrixNode, hasMatrix := mappingLookup(stratNode, "matrix")
@@ -498,6 +501,7 @@ func inspectVerifyMatrixOS(fileName, jobID string, jobNode *yaml.Node) []string 
 					violations = append(violations, fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.include' entries must be YAML mappings.", fileName, jobID))
 					continue
 				}
+				// GitHub Actions does not evaluate YAML merge keys (<<:), so scanning direct mapping keys avoids false merge resolution.
 				for _, incOSNode := range mappingLookupAllFold(item, "os") {
 					runnerVal, err := scalarString(incOSNode)
 					if err != nil || !allowedVerifyRunners[strings.TrimSpace(runnerVal)] {
