@@ -532,11 +532,33 @@ func (s *Server) handleGetAuditBundle(ctx context.Context, raw json.RawMessage) 
 }
 
 func (s *Server) handleRecordAudits(ctx context.Context, raw json.RawMessage) (any, error) {
+	type discrepancyInput struct {
+		BulletID string                          `json:"bullet_id"`
+		FactID   string                          `json:"fact_id"`
+		Severity domain.AuditDiscrepancySeverity `json:"severity"`
+		Finding  string                          `json:"finding"`
+	}
+	type factCheckInput struct {
+		CriticAgent   string             `json:"critic_agent"`
+		Summary       string             `json:"summary"`
+		Discrepancies []discrepancyInput `json:"discrepancies"`
+		Passed        *bool              `json:"passed"`
+		RecordedAt    time.Time          `json:"recorded_at"`
+	}
+	type alignmentCheckInput struct {
+		CriticAgent     string    `json:"critic_agent"`
+		Summary         string    `json:"summary"`
+		MatchedSignals  []string  `json:"matched_signals"`
+		MissingSignals  []string  `json:"missing_signals"`
+		Recommendations []string  `json:"recommendations"`
+		Passed          *bool     `json:"passed"`
+		RecordedAt      time.Time `json:"recorded_at"`
+	}
 	type input struct {
-		ApplicationID  string                       `json:"application_id"`
-		DraftSHA256    string                       `json:"draft_sha256"`
-		FactCheck      *domain.FactCheckReport      `json:"fact_check"`
-		AlignmentCheck *domain.AlignmentCheckReport `json:"alignment_check"`
+		ApplicationID  string               `json:"application_id"`
+		DraftSHA256    string               `json:"draft_sha256"`
+		FactCheck      *factCheckInput      `json:"fact_check"`
+		AlignmentCheck *alignmentCheckInput `json:"alignment_check"`
 	}
 	in, err := decodeArgsStrict[input](raw)
 	if err != nil {
@@ -546,15 +568,62 @@ func (s *Server) handleRecordAudits(ctx context.Context, raw json.RawMessage) (a
 	if appID == "" {
 		return nil, errors.New("application_id is required")
 	}
+	if in.FactCheck == nil {
+		return nil, errors.New("fact_check is required")
+	}
+	if strings.TrimSpace(in.FactCheck.CriticAgent) == "" {
+		return nil, errors.New("fact_check.critic_agent is required")
+	}
+	if in.FactCheck.Passed == nil {
+		return nil, errors.New("fact_check.passed is required")
+	}
+	var discrepancies []domain.FactualDiscrepancy
+	if len(in.FactCheck.Discrepancies) > 0 {
+		discrepancies = make([]domain.FactualDiscrepancy, len(in.FactCheck.Discrepancies))
+		for i, d := range in.FactCheck.Discrepancies {
+			if strings.TrimSpace(d.Finding) == "" {
+				return nil, fmt.Errorf("fact_check.discrepancies[%d].finding is required", i)
+			}
+			discrepancies[i] = domain.FactualDiscrepancy{
+				BulletID: d.BulletID,
+				FactID:   d.FactID,
+				Severity: d.Severity,
+				Finding:  d.Finding,
+			}
+		}
+	}
+	if in.AlignmentCheck == nil {
+		return nil, errors.New("alignment_check is required")
+	}
+	if strings.TrimSpace(in.AlignmentCheck.CriticAgent) == "" {
+		return nil, errors.New("alignment_check.critic_agent is required")
+	}
+	if in.AlignmentCheck.Passed == nil {
+		return nil, errors.New("alignment_check.passed is required")
+	}
 
 	app, err := s.vault.GetApplicationContext(ctx, appID)
 	if err != nil {
 		return nil, err
 	}
 	if err := app.RecordAudits(domain.AuditBundle{
-		DraftSHA256:    strings.TrimSpace(in.DraftSHA256),
-		FactCheck:      in.FactCheck,
-		AlignmentCheck: in.AlignmentCheck,
+		DraftSHA256: strings.TrimSpace(in.DraftSHA256),
+		FactCheck: &domain.FactCheckReport{
+			CriticAgent:   in.FactCheck.CriticAgent,
+			Summary:       in.FactCheck.Summary,
+			Discrepancies: discrepancies,
+			Passed:        *in.FactCheck.Passed,
+			RecordedAt:    in.FactCheck.RecordedAt,
+		},
+		AlignmentCheck: &domain.AlignmentCheckReport{
+			CriticAgent:     in.AlignmentCheck.CriticAgent,
+			Summary:         in.AlignmentCheck.Summary,
+			MatchedSignals:  in.AlignmentCheck.MatchedSignals,
+			MissingSignals:  in.AlignmentCheck.MissingSignals,
+			Recommendations: in.AlignmentCheck.Recommendations,
+			Passed:          *in.AlignmentCheck.Passed,
+			RecordedAt:      in.AlignmentCheck.RecordedAt,
+		},
 	}); err != nil {
 		return nil, err
 	}
