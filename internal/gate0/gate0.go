@@ -43,6 +43,34 @@ var allowedCanonicalStepKeys = map[string]bool{
 	"timeout-minutes":   true,
 }
 
+var allowedVerifyJobKeys = map[string]bool{
+	"name":              true,
+	"permissions":       true,
+	"runs-on":           true,
+	"strategy":          true,
+	"steps":             true,
+	"uses":              true,
+	"defaults":          true,
+	"working-directory": true,
+	"env":               true,
+	"if":                true,
+	"continue-on-error": true,
+	"timeout-minutes":   true,
+}
+
+var allowedVerifyRunners = map[string]bool{
+	"ubuntu-latest":  true,
+	"ubuntu-24.04":   true,
+	"ubuntu-22.04":   true,
+	"windows-latest": true,
+	"windows-2025":   true,
+	"windows-2022":   true,
+	"macos-latest":   true,
+	"macos-15":       true,
+	"macos-14":       true,
+	"macos-13":       true,
+}
+
 var canonicalCIRuns = map[string]bool{
 	"./scripts/ci-local.ps1 -CI":            true,
 	"pwsh ./scripts/ci-local.ps1 -CI":       true,
@@ -334,9 +362,118 @@ func inspectJob(fileName, jobID string, jobNode *yaml.Node) (bool, []string) {
 				}
 			}
 		}
+		violations = append(violations, inspectVerifyJobRunsOn(fileName, jobID, jobNode, jobHasSteps, jobUsesReusable)...)
+		for i := 0; i+1 < len(jobNode.Content); i += 2 {
+			kNode := jobNode.Content[i]
+			if kNode == nil || kNode.Kind != yaml.ScalarNode {
+				continue
+			}
+			if !allowedVerifyJobKeys[kNode.Value] {
+				violations = append(violations, fmt.Sprintf("%s: verify job '%s' must not define execution-altering or unsupported key '%s:' to preserve single-source contract.", fileName, jobID, kNode.Value))
+			}
+		}
 	}
 
 	return isVerifyJob, violations
+}
+
+func inspectVerifyJobRunsOn(fileName, jobID string, jobNode *yaml.Node, jobHasSteps bool, usesReusable string) []string {
+	runsOnNode, hasRunsOn := mappingLookup(jobNode, "runs-on")
+	if usesReusable != "" {
+		if hasRunsOn {
+			return []string{fmt.Sprintf("%s: reusable verify job '%s' must not define 'runs-on:' ('%s') to preserve single-source contract.", fileName, jobID, scalarOrPlaceholder(runsOnNode))}
+		}
+		return nil
+	}
+
+	if !hasRunsOn || isNullScalar(runsOnNode) {
+		if jobHasSteps {
+			return []string{fmt.Sprintf("%s: verify job '%s' must define an allowlisted 'runs-on:' runner.", fileName, jobID)}
+		}
+		return nil
+	}
+
+	runsOnVal, err := scalarString(runsOnNode)
+	if err != nil {
+		return []string{fmt.Sprintf("%s: verify job '%s' 'runs-on:' must be a scalar GitHub-hosted runner or '${{ matrix.os }}'.", fileName, jobID)}
+	}
+
+	runsOn := strings.TrimSpace(runsOnVal)
+	if allowedVerifyRunners[runsOn] {
+		return nil
+	}
+	if isMatrixOSExpression(runsOn) {
+		return inspectVerifyMatrixOS(fileName, jobID, jobNode)
+	}
+
+	return []string{fmt.Sprintf("%s: verify job '%s' defines non-allowlisted 'runs-on:' ('%s'); only approved GitHub-hosted runners or '${{ matrix.os }}' are permitted.", fileName, jobID, runsOn)}
+}
+
+func isMatrixOSExpression(s string) bool {
+	if !strings.HasPrefix(s, "${{") || !strings.HasSuffix(s, "}}") {
+		return false
+	}
+	return strings.TrimSpace(s[3:len(s)-2]) == "matrix.os"
+}
+
+func inspectVerifyMatrixOS(fileName, jobID string, jobNode *yaml.Node) []string {
+	stratNode, hasStrat := mappingLookup(jobNode, "strategy")
+	if !hasStrat || isNullScalar(stratNode) {
+		return []string{fmt.Sprintf("%s: verify job '%s' uses '${{ matrix.os }}' without a 'strategy.matrix.os' allowlist.", fileName, jobID)}
+	}
+	if stratNode.Kind != yaml.MappingNode {
+		return nil
+	}
+
+	matrixNode, hasMatrix := mappingLookup(stratNode, "matrix")
+	if !hasMatrix || isNullScalar(matrixNode) {
+		return []string{fmt.Sprintf("%s: verify job '%s' uses '${{ matrix.os }}' without a 'strategy.matrix.os' allowlist.", fileName, jobID)}
+	}
+	if matrixNode.Kind != yaml.MappingNode {
+		return []string{fmt.Sprintf("%s: verify job '%s' 'strategy.matrix' must be a YAML mapping when 'runs-on:' uses '${{ matrix.os }}'.", fileName, jobID)}
+	}
+
+	osNode, hasOS := mappingLookup(matrixNode, "os")
+	if !hasOS || isNullScalar(osNode) {
+		return []string{fmt.Sprintf("%s: verify job '%s' uses '${{ matrix.os }}' without a 'strategy.matrix.os' list.", fileName, jobID)}
+	}
+	if osNode.Kind != yaml.SequenceNode || len(osNode.Content) == 0 {
+		return []string{fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.os' must be a non-empty YAML sequence of allowlisted runners.", fileName, jobID)}
+	}
+
+	var violations []string
+	for _, elem := range osNode.Content {
+		runnerVal, err := scalarString(elem)
+		if err != nil {
+			violations = append(violations, fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.os' entries must be scalar runner strings.", fileName, jobID))
+			continue
+		}
+		runner := strings.TrimSpace(runnerVal)
+		if !allowedVerifyRunners[runner] {
+			violations = append(violations, fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.os' contains non-allowlisted runner '%s'.", fileName, jobID, runner))
+		}
+	}
+
+	if incNode, hasInc := mappingLookup(matrixNode, "include"); hasInc && !isNullScalar(incNode) {
+		if incNode.Kind != yaml.SequenceNode {
+			violations = append(violations, fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.include' must be a YAML sequence.", fileName, jobID))
+		} else {
+			for _, item := range incNode.Content {
+				if item.Kind != yaml.MappingNode {
+					violations = append(violations, fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.include' entries must be YAML mappings.", fileName, jobID))
+					continue
+				}
+				if incOSNode, hasIncOS := mappingLookup(item, "os"); hasIncOS {
+					runnerVal, err := scalarString(incOSNode)
+					if err != nil || !allowedVerifyRunners[strings.TrimSpace(runnerVal)] {
+						violations = append(violations, fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.include' contains non-allowlisted 'os' runner '%s'.", fileName, jobID, scalarOrPlaceholder(incOSNode)))
+					}
+				}
+			}
+		}
+	}
+
+	return violations
 }
 
 func inspectStep(fileName, jobID string, stepNode *yaml.Node) (bool, []string) {

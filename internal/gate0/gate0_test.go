@@ -475,6 +475,109 @@ jobs:
 				"ci.yaml: verify job 'hybrid-verify' must not define both 'uses:' and 'steps:'",
 			},
 		},
+		{
+			name:     "positive_verify_job_matrix_os_allowlisted_runners",
+			fileName: "ci.yaml",
+			yaml: `---
+name: CI
+jobs:
+  test-and-build:
+    name: Test & Build (${{ matrix.os }})
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Run CI
+        shell: pwsh
+        run: ./scripts/ci-local.ps1 -CI
+`,
+		},
+		{
+			name:     "negative_verify_job_container_services_and_unallowlisted_runs_on",
+			fileName: "ci.yaml",
+			yaml: `---
+name: CI
+jobs:
+  test-and-build:
+    runs-on: self-hosted
+    container: golang:1.25
+    services:
+      db:
+        image: postgres:16
+    steps:
+      - name: Run CI
+        run: ./scripts/ci-local.ps1 -CI
+  custom-seq-runner:
+    runs-on: [self-hosted, linux]
+    steps:
+      - name: Run CI
+        run: ./scripts/ci-local.ps1 -CI
+  custom-expr-runner:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Run CI
+        run: ./scripts/ci-local.ps1 -CI
+`,
+			wantSubstrs: []string{
+				"ci.yaml: verify job 'test-and-build' must not define execution-altering or unsupported key 'container:' to preserve single-source contract.",
+				"ci.yaml: verify job 'test-and-build' must not define execution-altering or unsupported key 'services:' to preserve single-source contract.",
+				"ci.yaml: verify job 'test-and-build' defines non-allowlisted 'runs-on:' ('self-hosted')",
+				"ci.yaml: verify job 'custom-seq-runner' 'runs-on:' must be a scalar GitHub-hosted runner or '${{ matrix.os }}'",
+				"ci.yaml: verify job 'custom-expr-runner' defines non-allowlisted 'runs-on:' ('${{ inputs.runner }}')",
+			},
+		},
+		{
+			name:     "negative_verify_job_matrix_os_rejects_unallowlisted_and_missing_matrix",
+			fileName: "ci.yaml",
+			yaml: `---
+name: CI
+jobs:
+  test-and-build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, self-hosted]
+        include:
+          - os: custom-runner
+    steps:
+      - name: Run CI
+        run: ./scripts/ci-local.ps1 -CI
+  missing-matrix:
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Run CI
+        run: ./scripts/ci-local.ps1 -CI
+`,
+			wantSubstrs: []string{
+				"ci.yaml: verify job 'test-and-build' 'strategy.matrix.os' contains non-allowlisted runner 'self-hosted'.",
+				"ci.yaml: verify job 'test-and-build' 'strategy.matrix.include' contains non-allowlisted 'os' runner 'custom-runner'.",
+				"ci.yaml: verify job 'missing-matrix' uses '${{ matrix.os }}' without a 'strategy.matrix.os' allowlist.",
+			},
+		},
+		{
+			name:     "negative_reusable_verify_caller_rejects_with_secrets_and_runs_on",
+			fileName: "release.yaml",
+			yaml: `---
+name: Release
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yaml
+    runs-on: ubuntu-latest
+    with:
+      skip-tests: true
+    secrets: inherit
+`,
+			wantSubstrs: []string{
+				"release.yaml: reusable verify job 'verify' must not define 'runs-on:' ('ubuntu-latest') to preserve single-source contract.",
+				"release.yaml: verify job 'verify' must not define execution-altering or unsupported key 'with:' to preserve single-source contract.",
+				"release.yaml: verify job 'verify' must not define execution-altering or unsupported key 'secrets:' to preserve single-source contract.",
+			},
+		},
 	}
 
 	for _, tc := range cases {
