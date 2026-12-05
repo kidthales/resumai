@@ -460,10 +460,18 @@ func (s *Server) handleGetAuditBundle(ctx context.Context, raw json.RawMessage) 
 		citedFacts = append(citedFacts, fact)
 
 		if _, seenRole := roleMap[fact.RoleID]; !seenRole {
-			if role, rerr := s.vault.GetRole(ctx, fact.RoleID); rerr == nil && role != nil {
+			role, rerr := ignoreNotFound(s.vault.GetRole(ctx, fact.RoleID))
+			if rerr != nil {
+				return nil, rerr
+			}
+			if role != nil {
 				roleMap[role.ID] = role
 				if _, seenOrg := orgMap[role.OrgID]; !seenOrg {
-					if org, oerr := s.vault.GetOrganization(ctx, role.OrgID); oerr == nil && org != nil {
+					org, oerr := ignoreNotFound(s.vault.GetOrganization(ctx, role.OrgID))
+					if oerr != nil {
+						return nil, oerr
+					}
+					if org != nil {
 						orgMap[org.ID] = org
 					}
 				}
@@ -488,8 +496,9 @@ func (s *Server) handleGetAuditBundle(ctx context.Context, raw json.RawMessage) 
 
 	var archetype *domain.Archetype
 	if app.ArchetypeID != "" {
-		if arch, aerr := s.vault.GetArchetype(ctx, app.ArchetypeID); aerr == nil {
-			archetype = arch
+		archetype, err = ignoreNotFound(s.vault.GetArchetype(ctx, app.ArchetypeID))
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -501,9 +510,9 @@ func (s *Server) handleGetAuditBundle(ctx context.Context, raw json.RawMessage) 
 		education = []*domain.Education{}
 	}
 
-	var logistics *domain.CandidateLogistics
-	if cl, lerr := s.vault.GetCandidateLogistics(ctx); lerr == nil {
-		logistics = cl
+	logistics, err := ignoreNotFound(s.vault.GetCandidateLogistics(ctx))
+	if err != nil {
+		return nil, err
 	}
 
 	draftSHA256, err := app.Draft.ContentSHA256()
@@ -531,14 +540,40 @@ func (s *Server) handleGetAuditBundle(ctx context.Context, raw json.RawMessage) 
 	}, nil
 }
 
+type recordAuditsDiscrepancyInput struct {
+	BulletID string                          `json:"bullet_id"`
+	FactID   string                          `json:"fact_id"`
+	Severity domain.AuditDiscrepancySeverity `json:"severity"`
+	Finding  string                          `json:"finding"`
+}
+
+type recordAuditsFactCheckInput struct {
+	CriticAgent   string                         `json:"critic_agent"`
+	Summary       string                         `json:"summary"`
+	Discrepancies []recordAuditsDiscrepancyInput `json:"discrepancies"`
+	Passed        *bool                          `json:"passed"`
+	RecordedAt    time.Time                      `json:"recorded_at"`
+}
+
+type recordAuditsAlignmentCheckInput struct {
+	CriticAgent     string    `json:"critic_agent"`
+	Summary         string    `json:"summary"`
+	MatchedSignals  []string  `json:"matched_signals"`
+	MissingSignals  []string  `json:"missing_signals"`
+	Recommendations []string  `json:"recommendations"`
+	Passed          *bool     `json:"passed"`
+	RecordedAt      time.Time `json:"recorded_at"`
+}
+
+type recordAuditsInput struct {
+	ApplicationID  string                           `json:"application_id"`
+	DraftSHA256    string                           `json:"draft_sha256"`
+	FactCheck      *recordAuditsFactCheckInput      `json:"fact_check"`
+	AlignmentCheck *recordAuditsAlignmentCheckInput `json:"alignment_check"`
+}
+
 func (s *Server) handleRecordAudits(ctx context.Context, raw json.RawMessage) (any, error) {
-	type input struct {
-		ApplicationID  string                       `json:"application_id"`
-		DraftSHA256    string                       `json:"draft_sha256"`
-		FactCheck      *domain.FactCheckReport      `json:"fact_check"`
-		AlignmentCheck *domain.AlignmentCheckReport `json:"alignment_check"`
-	}
-	in, err := decodeArgsStrict[input](raw)
+	in, err := decodeArgsStrict[recordAuditsInput](raw)
 	if err != nil {
 		return nil, err
 	}
@@ -546,15 +581,65 @@ func (s *Server) handleRecordAudits(ctx context.Context, raw json.RawMessage) (a
 	if appID == "" {
 		return nil, errors.New("application_id is required")
 	}
+	if in.FactCheck == nil {
+		return nil, errors.New("fact_check is required")
+	}
+	if strings.TrimSpace(in.FactCheck.CriticAgent) == "" {
+		return nil, errors.New("fact_check.critic_agent is required")
+	}
+	if in.FactCheck.Passed == nil {
+		return nil, errors.New("fact_check.passed is required")
+	}
+	var discrepancies []domain.FactualDiscrepancy
+	if len(in.FactCheck.Discrepancies) > 0 {
+		discrepancies = make([]domain.FactualDiscrepancy, len(in.FactCheck.Discrepancies))
+		for i, d := range in.FactCheck.Discrepancies {
+			if err := d.Severity.Validate(); err != nil {
+				return nil, fmt.Errorf("fact_check.discrepancies[%d].severity: %w", i, err)
+			}
+			if strings.TrimSpace(d.Finding) == "" {
+				return nil, fmt.Errorf("fact_check.discrepancies[%d].finding is required", i)
+			}
+			discrepancies[i] = domain.FactualDiscrepancy{
+				BulletID: d.BulletID,
+				FactID:   d.FactID,
+				Severity: d.Severity,
+				Finding:  d.Finding,
+			}
+		}
+	}
+	if in.AlignmentCheck == nil {
+		return nil, errors.New("alignment_check is required")
+	}
+	if strings.TrimSpace(in.AlignmentCheck.CriticAgent) == "" {
+		return nil, errors.New("alignment_check.critic_agent is required")
+	}
+	if in.AlignmentCheck.Passed == nil {
+		return nil, errors.New("alignment_check.passed is required")
+	}
 
 	app, err := s.vault.GetApplicationContext(ctx, appID)
 	if err != nil {
 		return nil, err
 	}
 	if err := app.RecordAudits(domain.AuditBundle{
-		DraftSHA256:    strings.TrimSpace(in.DraftSHA256),
-		FactCheck:      in.FactCheck,
-		AlignmentCheck: in.AlignmentCheck,
+		DraftSHA256: strings.TrimSpace(in.DraftSHA256),
+		FactCheck: &domain.FactCheckReport{
+			CriticAgent:   in.FactCheck.CriticAgent,
+			Summary:       in.FactCheck.Summary,
+			Discrepancies: discrepancies,
+			Passed:        *in.FactCheck.Passed,
+			RecordedAt:    in.FactCheck.RecordedAt,
+		},
+		AlignmentCheck: &domain.AlignmentCheckReport{
+			CriticAgent:     in.AlignmentCheck.CriticAgent,
+			Summary:         in.AlignmentCheck.Summary,
+			MatchedSignals:  in.AlignmentCheck.MatchedSignals,
+			MissingSignals:  in.AlignmentCheck.MissingSignals,
+			Recommendations: in.AlignmentCheck.Recommendations,
+			Passed:          *in.AlignmentCheck.Passed,
+			RecordedAt:      in.AlignmentCheck.RecordedAt,
+		},
 	}); err != nil {
 		return nil, err
 	}
@@ -723,4 +808,17 @@ func slugify(s string) string {
 		}
 	}
 	return strings.Trim(b.String(), "-")
+}
+
+// ignoreNotFound suppresses domain.ErrNotFound for optional vault lookups while
+// propagating all other read or decode errors.
+func ignoreNotFound[T any](v T, err error) (T, error) {
+	if err != nil {
+		var zero T
+		if errors.Is(err, domain.ErrNotFound) {
+			return zero, nil
+		}
+		return zero, err
+	}
+	return v, nil
 }
