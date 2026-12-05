@@ -560,6 +560,44 @@ jobs:
 			},
 		},
 		{
+			name:     "negative_verify_job_matrix_os_case_insensitive_keys_and_shadowing",
+			fileName: "ci.yaml",
+			yaml: `---
+name: CI
+jobs:
+  test-and-build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        OS: [self-hosted]
+        include:
+          - OS: custom-runner
+          - os: ubuntu-latest
+            Os: another-self-hosted
+    steps:
+      - name: Run CI
+        run: ./scripts/ci-local.ps1 -CI
+`,
+			wantSubstrs: []string{
+				"ci.yaml: verify job 'test-and-build' 'strategy.matrix.os' contains non-allowlisted runner 'self-hosted'.",
+				"ci.yaml: verify job 'test-and-build' 'strategy.matrix.include' contains non-allowlisted 'os' runner 'custom-runner'.",
+				"ci.yaml: verify job 'test-and-build' 'strategy.matrix.include' contains non-allowlisted 'os' runner 'another-self-hosted'.",
+			},
+		},
+		{
+			name:     "negative_canonical_ci_windows_backslash_path_fails_closed",
+			fileName: `.github\workflows\CI.YAML`,
+			yaml: `---
+name: CI
+jobs: {}
+`,
+			wantSubstrs: []string{
+				`.github\workflows\CI.YAML: canonical CI workflow must define at least one verify job to preserve single-source contract.`,
+			},
+		},
+		{
 			name:     "negative_reusable_verify_caller_rejects_with_secrets_and_runs_on",
 			fileName: "release.yaml",
 			yaml: `---

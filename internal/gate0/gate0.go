@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -105,7 +106,7 @@ var canonicalCIWorkflowFiles = map[string]bool{
 }
 
 func isCanonicalCIWorkflowFile(fileName string) bool {
-	base := filepath.Base(strings.ReplaceAll(fileName, "\\", "/"))
+	base := path.Base(strings.ReplaceAll(fileName, "\\", "/"))
 	return canonicalCIWorkflowFiles[strings.ToLower(base)]
 }
 
@@ -460,24 +461,31 @@ func inspectVerifyMatrixOS(fileName, jobID string, jobNode *yaml.Node) []string 
 		return []string{fmt.Sprintf("%s: verify job '%s' 'strategy.matrix' must be a YAML mapping when 'runs-on:' uses '${{ matrix.os }}'.", fileName, jobID)}
 	}
 
-	osNode, hasOS := mappingLookup(matrixNode, "os")
-	if !hasOS || isNullScalar(osNode) {
+	osNodes := mappingLookupAllFold(matrixNode, "os")
+	if len(osNodes) == 0 {
 		return []string{fmt.Sprintf("%s: verify job '%s' uses '${{ matrix.os }}' without a 'strategy.matrix.os' list.", fileName, jobID)}
-	}
-	if osNode.Kind != yaml.SequenceNode || len(osNode.Content) == 0 {
-		return []string{fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.os' must be a non-empty YAML sequence of allowlisted runners.", fileName, jobID)}
 	}
 
 	var violations []string
-	for _, elem := range osNode.Content {
-		runnerVal, err := scalarString(elem)
-		if err != nil {
-			violations = append(violations, fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.os' entries must be scalar runner strings.", fileName, jobID))
+	for _, osNode := range osNodes {
+		if isNullScalar(osNode) {
+			violations = append(violations, fmt.Sprintf("%s: verify job '%s' uses '${{ matrix.os }}' without a 'strategy.matrix.os' list.", fileName, jobID))
 			continue
 		}
-		runner := strings.TrimSpace(runnerVal)
-		if !allowedVerifyRunners[runner] {
-			violations = append(violations, fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.os' contains non-allowlisted runner '%s'.", fileName, jobID, runner))
+		if osNode.Kind != yaml.SequenceNode || len(osNode.Content) == 0 {
+			violations = append(violations, fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.os' must be a non-empty YAML sequence of allowlisted runners.", fileName, jobID))
+			continue
+		}
+		for _, elem := range osNode.Content {
+			runnerVal, err := scalarString(elem)
+			if err != nil {
+				violations = append(violations, fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.os' entries must be scalar runner strings.", fileName, jobID))
+				continue
+			}
+			runner := strings.TrimSpace(runnerVal)
+			if !allowedVerifyRunners[runner] {
+				violations = append(violations, fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.os' contains non-allowlisted runner '%s'.", fileName, jobID, runner))
+			}
 		}
 	}
 
@@ -490,7 +498,7 @@ func inspectVerifyMatrixOS(fileName, jobID string, jobNode *yaml.Node) []string 
 					violations = append(violations, fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.include' entries must be YAML mappings.", fileName, jobID))
 					continue
 				}
-				if incOSNode, hasIncOS := mappingLookup(item, "os"); hasIncOS {
+				for _, incOSNode := range mappingLookupAllFold(item, "os") {
 					runnerVal, err := scalarString(incOSNode)
 					if err != nil || !allowedVerifyRunners[strings.TrimSpace(runnerVal)] {
 						violations = append(violations, fmt.Sprintf("%s: verify job '%s' 'strategy.matrix.include' contains non-allowlisted 'os' runner '%s'.", fileName, jobID, scalarOrPlaceholder(incOSNode)))
@@ -639,6 +647,20 @@ func mappingLookup(m *yaml.Node, key string) (*yaml.Node, bool) {
 		}
 	}
 	return nil, false
+}
+
+func mappingLookupAllFold(m *yaml.Node, key string) []*yaml.Node {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil
+	}
+	var matches []*yaml.Node
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		kNode := m.Content[i]
+		if kNode != nil && kNode.Kind == yaml.ScalarNode && strings.EqualFold(kNode.Value, key) {
+			matches = append(matches, m.Content[i+1])
+		}
+	}
+	return matches
 }
 
 func isNullScalar(n *yaml.Node) bool {
