@@ -64,7 +64,7 @@ if ($CI) {
     # Verify required tools upfront under -CI so missing binaries never silently degrade
     $requiredTools = @(
         @{ Name = "go"; Hint = "Install Go 1.27.x (or Go 1.26.x with GOTOOLCHAIN auto-download enabled) and ensure 'go' is on PATH." },
-        @{ Name = "govulncheck"; Hint = "Install via 'go install golang.org/x/vuln/cmd/govulncheck@v1.9.0' and ensure GOPATH/bin is on PATH." },
+        @{ Name = "govulncheck"; Hint = "Install via 'go install golang.org/x/vuln/cmd/govulncheck@v1.11.0' and ensure GOPATH/bin is on PATH." },
         @{ Name = "gcc"; Hint = "Go -race requires CGO and a 64-bit C compiler (MinGW-w64 gcc on Windows; build-essential on Linux)." }
     )
     foreach ($tool in $requiredTools) {
@@ -265,7 +265,7 @@ try {
         } elseif ($CI) {
             throw "ERROR: -CI mode requires 'govulncheck' installed on PATH."
         } else {
-            $output = go -C $RootDir run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -C $RootDir ./... 2>&1
+            $output = go -C $RootDir run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -C $RootDir ./... 2>&1
             $exitCode = $LASTEXITCODE
             $outputStr = ($output | Out-String)
             if ($outputStr) {

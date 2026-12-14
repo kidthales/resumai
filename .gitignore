@@ -1,8 +1,7 @@
 # Binaries
 /bin/
 
-# Local CI Receipts & Coverage (NEVER COMMIT)
-/.ci-local/
+# Coverage & Test Artifacts (NEVER COMMIT)
 /coverage/
 *.test
 *.out

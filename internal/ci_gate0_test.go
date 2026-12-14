@@ -101,7 +101,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
       - name: Run CI Pipeline (Single Source of Truth)
         shell: pwsh
         continue-on-error: false

@@ -35,7 +35,7 @@ type allowlistedStepRule struct {
 // exactStepAllowlist maps "jobID/stepName" pairs to an allowlist rule specifying
 // either an exact expected run command or unconstrained command text.
 var exactStepAllowlist = map[string]allowlistedStepRule{
-	"test-and-build/Install govulncheck":                         {requireExactRun: true, expectedRun: "go install golang.org/x/vuln/cmd/govulncheck@v1.9.0"},
+	"test-and-build/Install govulncheck":                         {requireExactRun: true, expectedRun: "go install golang.org/x/vuln/cmd/govulncheck@v1.11.0"},
 	"notify/Dispatch consolidated status card to #dev-ci-builds": {},
 	"release/Build cross-platform stripped release binaries":     {},
 	"release/Verify tagged commit is on main":                    {},
