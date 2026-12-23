@@ -21,7 +21,7 @@ ResumAI `v0.2.0` replaces the legacy `v0.1.0` Docker/PHP/Symfony/Pandoc stack wi
 
 - **`resumai` binary** on `PATH` (for CLI usage and `mcp_config.json`: `"command": "resumai", "args": ["mcp"]`).
 - **Google Chrome or Microsoft Edge** on the host for `.pdf` export and page-budget DOM telemetry (optional override: `RESUMAI_CHROME_BIN` or `CHROME_BIN`).
-- **Building from source (optional)**: Go `1.26.7+` (`go.mod`) and PowerShell (`pwsh`) for `./scripts/build.ps1` and `./scripts/ci-local.ps1`.
+- **Building from source (optional)**: Go `1.27+` (`go.mod`) and PowerShell (`pwsh`) for `./scripts/build.ps1` and `./scripts/ci-local.ps1`.
 
 ## Installation
 
